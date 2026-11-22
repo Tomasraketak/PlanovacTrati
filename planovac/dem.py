@@ -7,9 +7,13 @@ Alternativně lze zadat vlastní GeoTIFF (např. DMR 5G od ČÚZK).
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import math
+import os
 from pathlib import Path
+import threading
+import time
 from typing import Callable
 
 import numpy as np
@@ -22,7 +26,18 @@ from .paths import cache_dir
 log = logging.getLogger(__name__)
 
 COPERNICUS_URL = "https://copernicus-dem-30m.s3.amazonaws.com/{name}/{name}.tif"
-USER_AGENT = "PlanovacTrati/1.0 (+https://github.com/tomasraketak/planovactrati)"
+USER_AGENT = "PlanovacTrati/2.0 (+https://github.com/tomasraketak/planovactrati)"
+
+_tls = threading.local()
+
+
+def _session() -> requests.Session:
+    s = getattr(_tls, "session", None)
+    if s is None:
+        s = requests.Session()
+        s.headers["User-Agent"] = USER_AGENT
+        _tls.session = s
+    return s
 
 
 def tile_name(lat: int, lon: int) -> str:
@@ -52,23 +67,30 @@ def download_tile(lat: int, lon: int, progress: Callable[[str], None] | None = N
     url = COPERNICUS_URL.format(name=name)
     if progress:
         progress(f"Stahuji výškový model {name} …")
-    tmp = path.with_suffix(".part")
+    tmp = folder / f"{name}.{os.getpid()}.{threading.get_ident()}.part"
+    sess = _session()
     for attempt in range(4):
         try:
-            with requests.get(url, stream=True, timeout=120, headers={"User-Agent": USER_AGENT}) as r:
+            with sess.get(url, stream=True, timeout=(15, 120)) as r:
                 if r.status_code in (403, 404):
-                    missing.write_text("tile not available")
+                    missing.write_text("tile not available", encoding="utf-8")
                     return None
                 r.raise_for_status()
                 with open(tmp, "wb") as f:
                     for chunk in r.iter_content(1 << 20):
-                        f.write(chunk)
-            tmp.replace(path)
+                        if chunk:
+                            f.write(chunk)
+            os.replace(tmp, path)
             return path
         except requests.RequestException as e:  # pragma: no cover - síť
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
             log.warning("Stažení %s selhalo (%s), pokus %d", name, e, attempt + 1)
             if attempt == 3:
                 raise RuntimeError(f"Nepodařilo se stáhnout výškový model {name}: {e}") from e
+            time.sleep(1.5 * (attempt + 1))
     return None
 
 
@@ -117,8 +139,13 @@ def load_dem(grid: Grid, custom_path: str = "", progress: Callable[[str], None] 
         _reproject_into(p, grid, dem)
     else:
         west, south, east, north = grid.bbox_lonlat(0.01)
-        for la, lo in tiles_for_bbox(west, south, east, north):
-            path = download_tile(la, lo, progress)
+        tiles = tiles_for_bbox(west, south, east, north)
+        if len(tiles) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(tiles))) as ex:
+                paths = list(ex.map(lambda ll: download_tile(ll[0], ll[1], progress), tiles))
+        else:
+            paths = [download_tile(la, lo, progress) for la, lo in tiles]
+        for path in paths:
             if path is not None:
                 if progress:
                     progress(f"Převzorkovávám {path.stem} na {grid.res:.0f} m …")
@@ -126,3 +153,4 @@ def load_dem(grid: Grid, custom_path: str = "", progress: Callable[[str], None] 
     if not np.isfinite(dem).any():
         raise RuntimeError("Výškový model pro zadanou oblast není k dispozici.")
     return fill_nan(dem)
+

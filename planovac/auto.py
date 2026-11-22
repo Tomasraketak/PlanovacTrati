@@ -108,6 +108,8 @@ def _osrm(a, b) -> tuple[float, float]:
 
 
 def _jeden(a, b, zdroj: str, klic: str) -> tuple[float, float, str]:
+    import threading
+
     key = hashlib.sha1(f"{a}|{b}|{zdroj}".encode()).hexdigest()[:20]
     cf = cache_dir("auto") / f"{key}.json"
     if cf.exists():
@@ -115,14 +117,21 @@ def _jeden(a, b, zdroj: str, klic: str) -> tuple[float, float, str]:
             d = json.loads(cf.read_text(encoding="utf-8"))
             return d["km"], d["s"], d["zdroj"]
         except Exception:
-            pass
-    km = s = None
+            try:
+                cf.unlink(missing_ok=True)
+            except OSError:
+                pass
     pouzity = zdroj
     if zdroj == "mapy":
         km, s = _mapy(a, b, klic)
     else:
         km, s = _osrm(a, b)
-    cf.write_text(json.dumps({"km": km, "s": s, "zdroj": pouzity}), encoding="utf-8")
+    tmp = cf.with_name(f"{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps({"km": km, "s": s, "zdroj": pouzity}), encoding="utf-8")
+        os.replace(tmp, cf)
+    except OSError:
+        tmp.unlink(missing_ok=True)
     return km, s, pouzity
 
 
@@ -133,6 +142,8 @@ def jizda_autem(stanice: list[tuple[str, float, float]], zdroj: str = "auto",
     ``zdroj``: "auto" (Mapy.cz, je-li klíč, jinak OSRM; při chybě Mapy.cz záloha OSRM), "mapy", "osrm".
     Vrací (řádky, varování).
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     klic = nacti_klic() if klic is None else klic
     varovani: list[str] = []
     if zdroj == "mapy" and not klic:
@@ -142,21 +153,38 @@ def jizda_autem(stanice: list[tuple[str, float, float]], zdroj: str = "auto",
         zdroj = "mapy" if klic else "osrm"
         if not klic:
             varovani.append("API klíč Mapy.cz není zadán – použit OSRM (bez dopravní situace).")
-    out: list[JizdaAutem] = []
-    for (n0, la0, lo0), (n1, la1, lo1) in zip(stanice[:-1], stanice[1:]):
+
+    pary = list(zip(stanice[:-1], stanice[1:]))
+
+    def dotaz(par):
+        (n0, la0, lo0), (n1, la1, lo1) = par
         a, b = (lo0, la0), (lo1, la1)
+        w: list[str] = []
         try:
             km, s, z = _jeden(a, b, zdroj, klic)
         except Exception as e:                    # noqa: BLE001
             if zdroj == "mapy":
                 try:
                     km, s, z = _jeden(a, b, "osrm", "")
-                    varovani.append(f"Mapy.cz selhalo ({str(e)[:80]}) – použit OSRM pro {n0} → {n1}.")
+                    w.append(f"Mapy.cz selhalo ({str(e)[:80]}) – použit OSRM pro {n0} → {n1}.")
                 except Exception as e2:           # noqa: BLE001
-                    varovani.append(f"Jízdu autem {n0} → {n1} se nepodařilo zjistit: {str(e2)[:100]}")
-                    continue
+                    w.append(f"Jízdu autem {n0} → {n1} se nepodařilo zjistit: {str(e2)[:100]}")
+                    return None, w
             else:
-                varovani.append(f"Jízdu autem {n0} → {n1} se nepodařilo zjistit: {str(e)[:100]}")
-                continue
-        out.append(JizdaAutem(n0, n1, km, s, "Mapy.cz" if z == "mapy" else "OSRM"))
+                w.append(f"Jízdu autem {n0} → {n1} se nepodařilo zjistit: {str(e)[:100]}")
+                return None, w
+        return JizdaAutem(n0, n1, km, s, "Mapy.cz" if z == "mapy" else "OSRM"), w
+
+    if len(pary) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(pary))) as ex:
+            vysl = list(ex.map(dotaz, pary))
+    else:
+        vysl = [dotaz(p) for p in pary]
+
+    out: list[JizdaAutem] = []
+    for item, w in vysl:
+        varovani.extend(w)
+        if item is not None:
+            out.append(item)
     return out, varovani
+

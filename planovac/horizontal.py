@@ -380,6 +380,51 @@ def _generate(pis, R, delta, points_xy, ds, varovani) -> Alignment:
     return Alignment(xy=xy, s=s, krivost=k_arr, prvky=prvky, body_s=body_s, varovani=varovani)
 
 
+def _generate_xy(pis, R, delta, ds: float) -> np.ndarray:
+    """Rychlá verze ``_generate`` vracející pouze souřadnice osy (pro hodnocení kandidátů ve ``zlepsi_osu``)."""
+    n = len(pis)
+    xs: list[np.ndarray] = [pis[0].xy[None, :]]
+    cur = pis[0].xy
+
+    def add_line(p, q):
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        L = float(np.hypot(dx, dy))
+        if L < 1e-6:
+            return
+        m = max(1, int(np.ceil(L / ds)))
+        tt = np.linspace(0.0, 1.0, m + 1)[1:]
+        xs.append(np.column_stack([p[0] + dx * tt, p[1] + dy * tt]))
+
+    for k in range(1, n - 1):
+        dk = delta[k]
+        rk = R[k]
+        if dk < 1e-6 or not np.isfinite(rk) or rk < 1.0:
+            add_line(cur, pis[k].xy)
+            cur = pis[k].xy
+            continue
+        u = _unit(pis[k].xy - pis[k - 1].xy)
+        v = _unit(pis[k + 1].xy - pis[k].xy)
+        T = rk * np.tan(dk * 0.5)
+        tc = pis[k].xy - T * u
+        ct = pis[k].xy + T * v
+        add_line(cur, tc)
+        left = (u[0] * v[1] - u[1] * v[0]) > 0
+        if left:
+            cx, cy = tc[0] - rk * u[1], tc[1] + rk * u[0]
+            sweep = dk
+        else:
+            cx, cy = tc[0] + rk * u[1], tc[1] - rk * u[0]
+            sweep = -dk
+        a0 = np.arctan2(tc[1] - cy, tc[0] - cx)
+        La = rk * dk
+        m = max(2, int(np.ceil(La / ds)))
+        ang = a0 + sweep * np.linspace(0.0, 1.0, m + 1)[1:]
+        xs.append(np.column_stack([cx + rk * np.cos(ang), cy + rk * np.sin(ang)]))
+        cur = ct
+    add_line(cur, pis[-1].xy)
+    return np.vstack(xs)
+
+
 # ----------------------------------------------------------------- zpřesnění osy proti hustému okolí
 
 def zlepsi_osu(al: Alignment, points_xy, objective, ds: float = 10.0, offsets=(-250.0, -120.0, -60.0, -30.0, -12.0, 12.0, 30.0, 60.0, 120.0, 250.0),
@@ -396,21 +441,21 @@ def zlepsi_osu(al: Alignment, points_xy, objective, ds: float = 10.0, offsets=(-
     pis = [_PI(p.xy.copy(), p.fixed, p.req_after, p.sym_after, p.rmin) for p in al.pis]
     puvodni = [p.xy.copy() for p in pis]
     Rmin, Rpref = al.Rmin, al.Rpref
+    rm = np.array([p.rmin for p in pis])
 
-    def hodnota(seznam):
+    def hodnota(seznam, prah: float = np.inf):
         R, delta = _fit_radii(seznam, Rmin, Rpref)
-        rm = np.array([p.rmin for p in seznam])
         # porušení minimálního poloměru (už původní osa je může mít) se silně penalizuje – nesmí přibýt
-        poruseni = 0.0
-        for k in range(1, len(seznam) - 1):
-            if delta[k] > 1e-6 and R[k] < rm[k] - 1e-6:
-                poruseni += (rm[k] - R[k]) / rm[k]
-        a = _generate(seznam, R, delta, points_xy, ds, [])
-        if not _bez_smycky(a.xy):
-            return np.inf, R, delta              # posun vrcholu nesmí vytvořit smyčku
-        return float(objective(a.xy)) + 1e7 * poruseni, R, delta
+        mask = (delta[1:-1] > 1e-6) & (R[1:-1] < rm[1:-1] - 1e-6)
+        poruseni = float(np.sum((rm[1:-1][mask] - R[1:-1][mask]) / rm[1:-1][mask])) if mask.any() else 0.0
+        xy = _generate_xy(seznam, R, delta, ds)
+        val = float(objective(xy)) + 1e7 * poruseni
+        # kontrolu samokřížení (Shapely is_simple) děláme líně jen pro kandidáty, kteří skutečně zlepšují výsledek
+        if val < prah and not _bez_smycky(xy):
+            return np.inf
+        return val
 
-    best, R0, d0 = hodnota(pis)
+    best = hodnota(pis)
     start = best
     for _ in range(sweeps):
         zlepseno = False
@@ -428,7 +473,7 @@ def zlepsi_osu(al: Alignment, points_xy, objective, ds: float = 10.0, offsets=(-
                 if np.hypot(*(novy - puvodni[k])) > max_posun:
                     continue
                 pis[k].xy = novy
-                h, _, _ = hodnota(pis)
+                h = hodnota(pis, lok_best - 1e-9)
                 if h < lok_best - 1e-9:
                     lok_best, lok_xy = h, novy
             pis[k].xy = lok_xy if lok_xy is not None else orig
@@ -442,3 +487,4 @@ def zlepsi_osu(al: Alignment, points_xy, objective, ds: float = 10.0, offsets=(-
     novy = _generate(pis, R, delta, points_xy, ds, list(al.varovani))
     novy.pis, novy.Rmin, novy.Rpref = pis, Rmin, Rpref
     return novy
+

@@ -65,11 +65,20 @@ a **tunel** (pod zástavbou, dražší). Rozhoduje součet *cena + penalizace de
 (výchozí 500 mil. Kč za minutu). Tunel se zvažuje jen pod dostatečně velkou zástavbou (≥ 800 m) – kratší nevyjde
 kvůli rampám při daném sklonu. Orientační doba výstavby tunelu se jen zobrazí, do rozhodování nevstupuje.
 
-### 🚏 Zastávky a podzemní stanice
+### 🚏 Zastávky, podzemní a vyvýšené stanice
 - **Zastávka** je malá stanice (kratší nástupiště, levnější) – typicky ji obsluhují jen zastávkové vlaky;
   rychlík a expres v ní nestaví (nastavuje se v *Linky*).
-- **Stanice i zastávky smí být až 15 m pod terénem** (nastavitelné); každý metr hloubky se připlácí. Program
-  stanici zahloubí sám, pokud je to levnější než násyp nebo estakáda (např. pod městem).
+- U každé **stanice i zastávky** lze v panelu vybraného bodu (po kliknutí na značku v mapě) nebo přímo v tabulce
+  bodů nastavit **výškové umístění**:
+  - **Automaticky** (`auto`) – výškové řešení rozhodne podle ceny (smí zahloubit až do globálního limitu, výchozích 15 m),
+  - **Povrchová** – koleje zůstanou v úrovni terénu (±0 m),
+  - **⬇️ Podzemní** – zadáte hloubku pod terénem (3–150 m; v posuvníku 5–80 m, v tabulce až 150 m). Při hloubce
+    ≥ 12 m (nastavitelné v *Koeficienty*) se stanice řeší jako **ražená podzemní** (0 demolic na povrchu) a koridor
+    se nemusí vyhýbat povrchovým budovám nad ní; mělčí stanice se řeší jako **hloubená**,
+  - **⬆️ Vyvýšená** – stanice/zastávka na estakádě v zadané výšce nad terénem (4–50 m).
+- V mapě jsou podzemní stanice označeny **fialově s přerušovaným okrajem**, vyvýšené **oranžově**. Na kartě
+  *📈 Profil a rychlost* najdete i přehlednou tabulku zadaných a dosažených hloubek všech stanic.
+- Body trasy lze také **importovat ze souboru GPX / KML** (např. export z Mapy.cz).
 
 ### 🛤️ Souběh se stávající tratí a silnicí
 - Kde osa nové trati vede **do ±4 m od stávající koleje**, využije se stávající těleso a pozemky: stavba je
@@ -158,7 +167,8 @@ z nich – bez nutnosti přepočítávat trať.
 | 📈 Profil a rychlost | podélný profil s barevnými úseky, sklony, rychlostní profil vlaku |
 | 🏗️ Stavby | souhrn a seznam tunelů/estakád/mostů, křížení, oblouky, obce u trati, chráněná území |
 | 💰 Rozpočet | položkový rozpočet a graf |
-| ⏱️ Jízdní doby | jízdní řád, úseky, průměrné rychlosti |
+| ⏱️ Jízdní doby | jízdní řád, úseky, průměrné rychlosti, porovnání vlak × linka a vlak × auto |
+| ⚖️ Porovnání | srovnání více spočítaných variant (tabulka s rozdíly Δ, společná mapa, překryté profily, graf cen, obnovení zadání a HTML/CSV export) |
 | ⬇️ Export | HTML report, GeoJSON, KML, CSV, YAML, ZIP |
 
 **V mapě** lze vpravo nahoře přepínat podklady (OSM, topografická, satelit) a vrstvy (jednotlivé typy staveb,
@@ -170,7 +180,9 @@ Najetím myší na úsek trati se zobrazí jeho typ, staničení a délka. Vlevo
 - Trasa vede jinudy, než chcete? Přidejte **průjezdní bod**.
 - Hodně tunelů? Zvyšte max. sklon nebo povolené prodloužení, případně váhu *Šetřit tunely*.
 - Trasa prochází vesnicí? Zvyšte váhu *Vyhýbat se obcím* (a zkontrolujte, že tam není zbytečně stanice).
-- Porovnání variant: uložte projekt pod různými jmény a porovnejte HTML reporty.
+- **Porovnání variant:** po každém výpočtu se automaticky uloží lehký snímek na kartu **⚖️ Porovnání** (nebo ji
+  pojmenujte tlačítkem *📌 Uložit do porovnání* na kartě Výsledek). Zkuste např. přepnout stanici na podzemní −25 m
+  nebo změnit rychlost a srovnejte obě varianty na jedné mapě i v jednom podélném profilu.
 - **Zdroje dat:** Overpass API (OSM) je občas přetížené – program to zkouší opakovaně na více serverech a pak
   (volba *Výpočet a data → Zdroj dat = Automaticky*) použije **Overture Maps** (budovy, silnice, železnice, voda,
   zástavba, sídla; čte se po částech z parquet souborů na S3, první použití vrstvy vytváří index a trvá déle,

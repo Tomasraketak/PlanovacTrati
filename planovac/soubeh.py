@@ -13,9 +13,11 @@ vzorcích výsledné osy po 10 m (``faktor_osy``).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import weakref
 
 import numpy as np
 import shapely
+from shapely import STRtree
 from shapely.geometry import MultiLineString, Point
 from shapely.ops import nearest_points
 
@@ -24,6 +26,32 @@ from .geo import Grid
 from .osm import OsmData
 
 ZELEZNICE, SILNICE = "stávající trať", "silnice"
+
+_SOUBEH_CACHE: dict[int, dict] = {}
+
+
+def _soubeh_index(osm: OsmData, cfg: Soubeh) -> dict:
+    """Kešovaný prostorový index kolejí a silničních pásů (vyhýbá se opakovanému bufferování při vyhodnocení variant)."""
+    key = id(osm)
+    sig = (len(osm.zeleznice), len(osm.silnice), cfg.silnice_tridy, float(cfg.silnice_vzdalenost_m))
+    cache = _SOUBEH_CACHE.get(key)
+    if cache is None:
+        cache = {}
+        _SOUBEH_CACHE[key] = cache
+        try:
+            weakref.finalize(osm, _SOUBEH_CACHE.pop, key, None)
+        except TypeError:
+            pass
+    if sig in cache:
+        return cache[sig]
+    kol_lines = [ls for ls in osm.zeleznice if ls.length > 0]
+    pasy = silnice_pasy(osm, cfg)
+    entry = {
+        "zel_tree": STRtree(kol_lines) if kol_lines else None,
+        "sil_tree": STRtree(pasy) if pasy else None,
+    }
+    cache[sig] = entry
+    return entry
 
 
 @dataclass
@@ -113,12 +141,18 @@ def faktor_osy(xy: np.ndarray, osm: OsmData, cfg: Soubeh):
     if not cfg.povolit or n == 0:
         return f, zel, sil
     pts = shapely.points(xy)
-    k = koleje(osm)
-    if k is not None:
-        zel = shapely.distance(pts, k) <= cfg.zeleznice_tolerance_m
-    pasy = silnice_pasy(osm, cfg)
-    if pasy:
-        sil = shapely.intersects(pts, shapely.union_all(pasy)) & ~zel
+    idx = _soubeh_index(osm, cfg)
+    zt = idx["zel_tree"]
+    if zt is not None and cfg.zeleznice_tolerance_m >= 0:
+        hit = zt.query(pts, predicate="dwithin", distance=float(cfg.zeleznice_tolerance_m))
+        if hit.shape[1] > 0:
+            zel[hit[0]] = True
+    st = idx["sil_tree"]
+    if st is not None:
+        hit = st.query(pts, predicate="intersects")
+        if hit.shape[1] > 0:
+            sil[hit[0]] = True
+            sil &= ~zel
     f[sil] = 1 - cfg.silnice_sleva_pct / 100.0
     f[zel] = 1 - cfg.zeleznice_sleva_pct / 100.0
     return f, zel, sil

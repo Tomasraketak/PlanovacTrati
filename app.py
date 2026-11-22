@@ -5,6 +5,8 @@ Spuštění:  streamlit run app.py   (nebo run.bat / run.sh)
 from __future__ import annotations
 
 import copy
+from dataclasses import replace as dc_replace
+import html
 import io
 import os
 import time
@@ -19,9 +21,27 @@ import streamlit.components.v1 as components
 from streamlit_folium import st_folium
 
 from planovac import __version__, aktualizace, diagnostika
-from planovac.config import PravidloOmezeni, TYP_PRUJEZD, TYP_STANICE, TYP_ZASTAVKA, TYPY_BODU, VLAK_VLASTNI, VLAKY, Bod, Linka, Project
+from planovac.config import (
+    PravidloOmezeni,
+    TYP_PRUJEZD,
+    TYP_STANICE,
+    TYP_ZASTAVKA,
+    TYPY_BODU,
+    UMISTENI_AUTO,
+    UMISTENI_PODZEMNI,
+    UMISTENI_POVRCH,
+    UMISTENI_TYPY,
+    UMISTENI_VYVYSENA,
+    VLAK_VLASTNI,
+    VLAKY,
+    VYCHOZI_HLOUBKA_PODZEMNI_M,
+    VYCHOZI_VYSKA_VYVYSENA_M,
+    Bod,
+    Linka,
+    Project,
+)
 from planovac.geo import to_xy
-from planovac.paths import OUTPUT_DIR, PROJECTS_DIR, ROOT
+from planovac.paths import OUTPUT_DIR, PROJECTS_DIR, ROOT, bezpecny_nazev_souboru
 
 st.set_page_config(page_title="Plánovač tratí", page_icon="🚄", layout="wide",
                    menu_items={"About": f"Plánovač tratí {__version__} – návrh osy VRT nad výškovým modelem a OSM."})
@@ -46,14 +66,14 @@ if _port:      # skrytý skript: chyby prohlížeče (např. bílá obrazovka) s
 
 CSS = """
 <style>
-.block-container {padding-top: 1.6rem; padding-bottom: 2rem;}
+.block-container {padding-top: 1.5rem; padding-bottom: 2rem;}
 .hero {background: linear-gradient(120deg,#1e3c72 0%,#2a5298 60%,#3a7bd5 100%); color: white;
-       padding: 18px 26px; border-radius: 14px; margin-bottom: 14px;}
-.hero h1 {color: white; margin: 0; font-size: 1.9rem;}
-.hero p {margin: 4px 0 0; opacity: .88;}
+       padding: 16px 24px; border-radius: 14px; margin-bottom: 14px;}
+.hero h1 {color: white; margin: 0; font-size: 1.85rem;}
+.hero p {margin: 4px 0 0; opacity: .9;}
 div[data-testid="stMetric"] {background: var(--secondary-background-color); border-radius: 12px; padding: 10px 14px;}
-div[data-testid="stMetricValue"] {font-size: 1.55rem;}
-.small-note {font-size: .85rem; opacity: .75;}
+div[data-testid="stMetricValue"] {font-size: 1.5rem;}
+.small-note {font-size: .85rem; opacity: .78;}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -66,6 +86,28 @@ def _default_project() -> Project:
     return Project(nazev="Nová trať")
 
 
+def _spocitej_pohled_mapy(body: list[Bod]):
+    if not body:
+        return [49.8, 15.5], 8, None
+    lats = [b.lat for b in body]
+    lons = [b.lon for b in body]
+    center = [float(np.mean(lats)), float(np.mean(lons))]
+    if len(body) >= 2:
+        bounds = [[min(lats), min(lons)], [max(lats), max(lons)]]
+        span = max(max(lons) - min(lons), (max(lats) - min(lats)) * 1.5, 1e-3)
+        zoom = int(np.clip(np.floor(np.log2(360.0 / span * 2.3)), 5, 14))
+        return center, zoom, bounds
+    return center, 11, None
+
+
+def _vycentruj_mapu(body: list[Bod]):
+    c, z, b = _spocitej_pohled_mapy(body)
+    st.session_state.mapa_center = c
+    st.session_state.mapa_zoom = z
+    st.session_state.mapa_bounds = b
+    st.session_state.mapa_ver = st.session_state.get("mapa_ver", 0) + 1
+
+
 def _init_state():
     ss = st.session_state
     if "projekt" not in ss:
@@ -73,15 +115,32 @@ def _init_state():
     ss.setdefault("vysledek", None)
     ss.setdefault("body_ver", 0)
     ss.setdefault("widget_ver", 0)
+    ss.setdefault("mapa_ver", 0)
+    ss.setdefault("mapa_center", [49.8, 15.5])
+    ss.setdefault("mapa_zoom", 8)
+    ss.setdefault("mapa_bounds", None)
     ss.setdefault("hledani", [])
     ss.setdefault("posledni_klik", None)
+    ss.setdefault("snimky_variant", [])
+    ss.setdefault("auto_porovnani", True)
+    ss.setdefault("posledni_ulozene_id", None)
 
 
 def _set_project(p: Project):
     st.session_state.projekt = p
     st.session_state.vysledek = None
+    st.session_state.vybrany = None
+    st.session_state.presun = False
     st.session_state.body_ver += 1
     st.session_state.widget_ver += 1
+    _vycentruj_mapu(p.body)
+
+
+def _prejmenuj_v_linkach(stary: str, novy: str):
+    if not stary or stary == novy:
+        return
+    for li in P.linky:
+        li.zastavky = [novy if z == stary else z for z in li.zastavky]
 
 
 _init_state()
@@ -108,7 +167,6 @@ def w(obj, attr, label, kind="number", **kw):
         new = st.number_input(label, value=float(val), key=key, **kw)
     setattr(obj, attr, new)
     return new
-
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -139,6 +197,20 @@ def odhad_rastru(P: Project) -> str:
         return ""
 
 
+from planovac import beh
+
+_bezi_uloha = beh.aktualni()
+_vypocet_bezi = _bezi_uloha is not None and not _bezi_uloha.hotovo
+
+# Předvolby návrhových parametrů pro rychlý start
+_PREDVOLBY_TRATI = {
+    "VRT 320 km/h (osobní, 30 ‰)": dict(rychlost_kmh=320.0, max_sklon_promile=30.0, max_prodlouzeni_pct=15.0),
+    "Rychlá trať 200 km/h (25 ‰)": dict(rychlost_kmh=200.0, max_sklon_promile=25.0, max_prodlouzeni_pct=20.0),
+    "Smíšená trať 160 km/h (12,5 ‰)": dict(rychlost_kmh=160.0, max_sklon_promile=12.5, max_prodlouzeni_pct=25.0),
+    "Příměstská / metro-VRT 120 km/h (35 ‰)": dict(rychlost_kmh=120.0, max_sklon_promile=35.0, max_prodlouzeni_pct=20.0),
+}
+
+
 # ============================================================================ sidebar
 
 with st.sidebar:
@@ -150,15 +222,23 @@ with st.sidebar:
         if soubory:
             vyber = st.selectbox("Uložené projekty", soubory, format_func=lambda p: p.stem)
             if st.button("Načíst projekt", width="stretch"):
-                _set_project(Project.load(vyber))
-                st.rerun()
+                try:
+                    _set_project(Project.load(vyber))
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Projekt nelze načíst: {e}")
         up = st.file_uploader("…nebo nahrát YAML", type=["yaml", "yml"])
         if up is not None and st.button("Načíst nahraný soubor", width="stretch"):
-            _set_project(Project.from_yaml(up.getvalue().decode("utf-8")))
-            st.rerun()
+            try:
+                _set_project(Project.from_yaml(up.getvalue().decode("utf-8")))
+                st.rerun()
+            except Exception as e:
+                st.error(f"Soubor nelze načíst: {e}")
         P.nazev = st.text_input("Název projektu", P.nazev, key=f"w{WV}_nazev")
-        nazev_souboru = st.text_input("Uložit jako (projekty/…yaml)", value=Path(P.nazev).stem.lower()
-                                      .replace(" ", "_").replace("–", "-")[:40], key=f"w{WV}_soubor")
+        vychozi_soubor = bezpecny_nazev_souboru(P.nazev)
+        nazev_souboru = bezpecny_nazev_souboru(
+            st.text_input("Uložit jako (projekty/…yaml)", value=vychozi_soubor, key=f"w{WV}_soubor")
+        )
         c1, c2 = st.columns(2)
         if c1.button("💾 Uložit", width="stretch"):
             PROJECTS_DIR.mkdir(exist_ok=True)
@@ -167,10 +247,28 @@ with st.sidebar:
         c2.download_button("⬇️ YAML", P.to_yaml().encode("utf-8"), file_name=f"{nazev_souboru}.yaml",
                            mime="text/yaml", width="stretch")
 
-    spustit = st.button("🚀 Navrhnout trať", type="primary", width="stretch")
+    spustit = st.button(
+        "⏳ Výpočet běží …" if _vypocet_bezi else "🚀 Navrhnout trať",
+        type="primary",
+        width="stretch",
+        disabled=_vypocet_bezi,
+    )
 
     with st.expander("⚙️ Návrhové parametry", expanded=True):
         n = P.navrh
+        pr_col1, pr_col2 = st.columns([3, 1])
+        predvolba = pr_col1.selectbox(
+            "Rychlá předvolba",
+            ["— vlastní —"] + list(_PREDVOLBY_TRATI),
+            label_visibility="collapsed",
+            key=f"w{WV}_predvolba_trati",
+        )
+        if pr_col2.button("Použít", width="stretch", disabled=predvolba not in _PREDVOLBY_TRATI,
+                          help="Nastaví rychlost, max. sklon a povolené prodloužení podle zvoleného typu trati"):
+            for attr, val in _PREDVOLBY_TRATI[predvolba].items():
+                setattr(n, attr, val)
+            st.session_state.widget_ver += 1
+            st.rerun()
         w(n, "rychlost_kmh", "Návrhová rychlost [km/h]", "slider", min_value=80.0, max_value=360.0, step=10.0, format="%.0f")
         w(n, "max_sklon_promile", "Max. podélný sklon [‰]", "slider", min_value=5.0, max_value=40.0, step=0.5, format="%.1f",
           help="VRT pro osobní dopravu běžně 25–35 ‰, smíšený provoz 12,5–18 ‰.")
@@ -245,7 +343,7 @@ with st.sidebar:
                 li.nazev = st.text_input("Název linky", li.nazev, key=f"w{WV}_linka_n{i}")
                 li.vsechny = st.checkbox("Zastavuje ve všech stanicích", li.vsechny, key=f"w{WV}_linka_v{i}")
                 if not li.vsechny:
-                    mezilehle = stanice_nazvy[1:-1]
+                    mezilehle = list(dict.fromkeys(stanice_nazvy[1:-1]))
                     li.zastavky = st.multiselect("Zastavuje v (prázdné = expres bez zastavení)", mezilehle,
                                                  default=[z for z in li.zastavky if z in mezilehle],
                                                  key=f"w{WV}_linka_z{i}")
@@ -278,7 +376,7 @@ with st.sidebar:
           help="Overpass bývá přetížený – v automatickém režimu se při jeho výpadku data načtou z Overture Maps "
                "(budovy, silnice, železnice, voda, zástavba, sídla). Chráněná území má jen Overpass.")
         w(vy, "zpresneni_osy", "Zpřesnit osu kolem budov (odtlačit od domů)", "check",
-          help="Po vložení oblouků lokálně posune vrcholy osy tak, aby zasáhla méně budov; výpočet se prodlouží o desítky sekund.")
+          help="Po vložení oblouků lokálně posune vrcholy osy tak, aby zasáhla méně budov.")
         w(vy, "chranena_uzemi", "Stahovat chráněná území", "check")
         w(vy, "okraj_km", "Okraj oblasti [km]", min_value=0.0, max_value=30.0, step=1.0)
         w(vy, "tolerance_zjednoduseni_m", "Tolerance zjednodušení osy [m]", min_value=20.0, max_value=1000.0, step=10.0)
@@ -294,9 +392,9 @@ with st.sidebar:
                 st.session_state.akt_stav = aktualizace.zkontroluj()
         stav = st.session_state.get("akt_stav")
         if stav:
-            n, popis = stav
-            (st.success if n == 0 else st.info if n else st.warning)(popis)
-            if n:
+            n_akt, popis = stav
+            (st.success if n_akt == 0 else st.info if n_akt else st.warning)(popis)
+            if n_akt:
                 if st.button("⬇️ Aktualizovat a restartovat", type="primary", width="stretch"):
                     with st.spinner("Stahuji novou verzi a knihovny …"):
                         ok, protokol = aktualizace.aktualizuj()
@@ -322,8 +420,8 @@ with st.sidebar:
             st.success(f"Uvolněno {aktualizace.smaz_cache():.0f} MB.")
             _cache_mb.clear()
         with st.expander("🩺 Diagnostika"):
-            i = diagnostika.info()
-            st.caption(f"Python {i['python']} · Streamlit {i['streamlit']} · {i['os']}")
+            info_d = diagnostika.info()
+            st.caption(f"Python {info_d['python']} · Streamlit {info_d['streamlit']} · {info_d['os']}")
             chyby = diagnostika.posledni_chyby()
             st.code(chyby or "Žádné zaznamenané chyby.", language="text")
             st.download_button("⬇️ Stáhnout diagnostiku (.zip)", diagnostika.zip_diagnostiky(), "diagnostika.zip",
@@ -333,7 +431,6 @@ with st.sidebar:
                 st.info(f"Složka výstupů: {OUTPUT_DIR}")
     st.markdown('<p class="small-note">Data: Copernicus DEM GLO-30, © OpenStreetMap. '
                 'Výsledky jsou orientační studie.</p>', unsafe_allow_html=True)
-
 
 
 def koeficienty_tab():
@@ -361,12 +458,14 @@ def koeficienty_tab():
                              "Násobí se posuvníkem „Nebourat domy“.")
             w(c, "zastavba_prirazka_mil_km", "Příplatek za vedení po povrchu zástavbou [mil. Kč/km]", min_value=0.0,
               step=100.0)
-            w(c, "rychlost_razeni_km_rok", "Postup ražby na jeden čelbu [km/rok]", min_value=0.1, max_value=3.0,
+            w(c, "rychlost_razeni_km_rok", "Postup ražby na jednu čelbu [km/rok]", min_value=0.1, max_value=3.0,
               step=0.1, help="Jen orientační odhad doby výstavby nejdelšího tunelu.")
         with b:
             w(n, "hloubka_tunelu_pod_mestem_m", "Hloubka nivelety pod ulicemi u tunelu pod zástavbou [m]",
               min_value=5.0, max_value=40.0, step=1.0)
-            w(n, "max_hloubka_stanice_m", "Stanice smí být až [m] pod terénem", min_value=0.0, max_value=40.0, step=1.0)
+            w(n, "max_hloubka_stanice_m", "Auto-stanice smí být až [m] pod terénem", min_value=0.0, max_value=60.0, step=1.0,
+              help="Platí pro stanice v režimu „auto“. U konkrétní stanice/zastávky můžete nastavit libovolnou "
+                   "hloubku (3–150 m) přímo na kartě Trasa a zastávky.")
             w(c, "podzemni_stanice_mil_m", "Podzemní stanice – příplatek za metr hloubky [mil. Kč]", min_value=0.0,
               step=5.0)
             w(c, "zastavka_mil", "Malá zastávka [mil. Kč]", min_value=0.0, step=25.0)
@@ -442,7 +541,7 @@ def koeficienty_tab():
     with st.expander("🐢 Úseky se sníženou rychlostí"):
         o = P.omezeni
         st.caption("Optimalizace smí na krátkých úsecích snížit rychlost (menší oblouky), když tím výrazně "
-                   "ušetří nebo zachrání domy. Pravidel může být libovolně mnoho – každé řádek v tabulce: "
+                   "ušetří nebo zachrání domy. Pravidel může být libovolně mnoho – každý řádek v tabulce: "
                    "do jaké délky, na jakou nejnižší rychlost, kolikrát a při jaké úspoře se použije.")
         w(o, "povolit", "Povolit úseky se sníženou rychlostí", "check")
         w(o, "max_pocet", "Max. počet úseků celkem (všechna pravidla)", min_value=0, max_value=30)
@@ -491,17 +590,17 @@ def koeficienty_tab():
 
 # ============================================================================= hlavička
 
-st.markdown(f"""<div class="hero"><h1>🚄 {P.nazev}</h1>
+podz_pocet = sum(1 for b in P.body if b.je_podzemni)
+podz_info = f" · ⬇️ {podz_pocet} podzemní" if podz_pocet else ""
+st.markdown(
+    f"""<div class="hero"><h1>🚄 {html.escape(P.nazev)}</h1>
 <p>Automatický návrh osy trati nad výškovým modelem a mapou – {P.navrh.rychlost_kmh:.0f} km/h ·
-max. sklon {P.navrh.max_sklon_promile:g} ‰ · prodloužení max. {P.navrh.max_prodlouzeni_pct:.0f} %</p></div>""",
-            unsafe_allow_html=True)
+max. sklon {P.navrh.max_sklon_promile:g} ‰ · prodloužení max. {P.navrh.max_prodlouzeni_pct:.0f} %{podz_info}</p></div>""",
+    unsafe_allow_html=True,
+)
 
 
 # =============================================================================== výpočet
-
-# Výpočet běží v samostatném procesu (planovac/beh.py) a stránka jen jednou za sekundu přečte průběh. Ve vláknech
-# serveru bral výpočet serveru procesor, spojení s prohlížečem padalo a po přepnutí záložky zůstala bílá obrazovka.
-from planovac import beh
 
 if spustit:
     chyby = P.validate()
@@ -512,6 +611,19 @@ if spustit:
         st.warning("Výpočet už běží.")
     else:
         beh.spust(copy.deepcopy(P))
+        st.rerun()
+
+
+def _uloz_snimek_varianty(res, nazev: str | None = None):
+    from planovac import varianty as var_mod
+
+    snimky = st.session_state.snimky_variant
+    sn = var_mod.vytvor_snimek(res, nazev=nazev, cislo=len(snimky) + 1)
+    snimky.append(sn)
+    if len(snimky) > 12:
+        del snimky[:-12]
+    st.session_state.posledni_ulozene_id = id(res)
+    return sn
 
 
 def _prubeh_vypoctu():
@@ -521,6 +633,11 @@ def _prubeh_vypoctu():
     if u.hotovo:
         if u.chyba is None:
             st.session_state.vysledek = u.vysledek
+            if st.session_state.get("auto_porovnani", True) and u.vysledek is not None:
+                try:
+                    _uloz_snimek_varianty(u.vysledek)
+                except Exception:  # noqa: BLE001
+                    diagnostika.zapis_vyjimku("uložení snímku varianty")
             st.session_state["karta"] = "🚄 Výsledek"
             st.session_state["_job_hotovo"] = f"Hotovo za {u.t1 - u.t0:.0f} s ✅"
         else:
@@ -553,21 +670,21 @@ if st.session_state.get("_job_chyba"):
 R = st.session_state.vysledek
 
 
-def mapa_do_souboru(html: str) -> str | None:
+def mapa_do_souboru(html_txt: str, prefix: str = "mapa") -> str | None:
     """Uloží HTML mapy do ``static/`` (UTF-8!) a vrátí URL, ze které ji načte iframe; None = nepodařilo se."""
     import hashlib
 
     try:
         d = ROOT / "static"
         d.mkdir(exist_ok=True)
-        f = d / f"mapa_{hashlib.sha1(html.encode('utf-8')).hexdigest()[:12]}.html"
+        f = d / f"{prefix}_{hashlib.sha1(html_txt.encode('utf-8')).hexdigest()[:12]}.html"
         if not f.exists():
-            for stara in d.glob("mapa_*.html"):
+            for stara in d.glob(f"{prefix}_*.html"):
                 try:
                     stara.unlink()
                 except OSError:
                     pass
-            f.write_text(html, encoding="utf-8")
+            f.write_text(html_txt, encoding="utf-8")
         return f"/app/static/{f.name}"
     except Exception:                                      # noqa: BLE001
         diagnostika.zapis_vyjimku("zápis mapy do static/")
@@ -575,7 +692,7 @@ def mapa_do_souboru(html: str) -> str | None:
 
 
 def vysl_cache(klic, fn):
-    """Výsledek drahé funkce (mapa, graf) se pro daný výpočet spočítá jen jednou – rerun je pak okamžitý."""
+    """Výsledek drahé funkce (mapa, graf, export) se pro daný výpočet spočítá jen jednou – rerun je okamžitý."""
     c = st.session_state.setdefault("_vc", {})
     if c.get("_id") != id(R):
         c.clear()
@@ -584,10 +701,20 @@ def vysl_cache(klic, fn):
         c[klic] = fn()
     return c[klic]
 
-# Karty se vykreslují líně (jen aktivní) – st.tabs by při každém kliku spouštěl kód všech 9 karet
-# (mapa, grafy, tabulky), rerun by trval sekundy a prvky by „blikaly“.
-KARTY = ["🗺️ Trasa a zastávky", "🚄 Výsledek", "📈 Profil a rychlost", "🏗️ Stavby",
-         "💰 Rozpočet", "⏱️ Jízdní doby", "🎛️ Koeficienty", "⬇️ Export", "❓ Nápověda"]
+
+# Karty se vykreslují líně (jen aktivní) – st.tabs by při každém kliku spouštěl kód všech karet.
+KARTY = [
+    "🗺️ Trasa a zastávky",
+    "🚄 Výsledek",
+    "📈 Profil a rychlost",
+    "🏗️ Stavby",
+    "💰 Rozpočet",
+    "⏱️ Jízdní doby",
+    "⚖️ Porovnání",
+    "🎛️ Koeficienty",
+    "⬇️ Export",
+    "❓ Nápověda",
+]
 if st.session_state.get("karta") not in KARTY:
     st.session_state["karta"] = KARTY[0]
 _vyber = st.segmented_control("Karta", KARTY, key="karta", label_visibility="collapsed", width="stretch")
@@ -607,23 +734,45 @@ if karta == KARTY[0]:
     ss.setdefault("klik_id", None)
     ss.setdefault("objekt_id", None)
 
-    def zmen_body(nove, vybrany=None):
+    def zmen_body(nove, vybrany=None, vycentrovat=False):
         """Uloží změnu bodů (s historií pro „Zpět“) a překreslí."""
         ss.historie = (ss.historie + [copy.deepcopy(P.body)])[-30:]
         P.body = nove
-        ss.vybrany = vybrany
+        ss.vybrany = vybrany if (vybrany is not None and 0 <= vybrany < len(nove)) else None
         ss.body_ver += 1
+        if vycentrovat:
+            _vycentruj_mapu(nove)
         st.rerun()
+
+    # Rychlý start pro prázdný projekt
+    if not P.body:
+        with st.container(border=True):
+            q1, q2, q3 = st.columns([3, 1.4, 1.6])
+            q1.markdown("👋 **Začněte klikáním do mapy**, nebo vyzkoušejte hotovou ukázku jedním klikem:")
+            demo_f = PROJECTS_DIR / "demo.yaml"
+            jizni_f = PROJECTS_DIR / "priklad_jizni_cechy.yaml"
+            if q2.button("⚡ Načíst rychlé Demo", width="stretch", disabled=not demo_f.exists(),
+                         help="Syntetický terén bez stahování dat – hotovo za pár sekund"):
+                _set_project(Project.load(demo_f))
+                st.rerun()
+            if q3.button("🇨🇿 Příklad Jižní Čechy", width="stretch", disabled=not jizni_f.exists(),
+                         help="Reálná trasa České Budějovice – Třeboň – J. Hradec – Jihlava"):
+                _set_project(Project.load(jizni_f))
+                st.rerun()
 
     left, right = st.columns([3, 2], gap="medium")
     with left:
-        c1, c2 = st.columns([3, 1])
+        c1, c2, c3 = st.columns([3.2, 0.9, 1.0])
         with c1:
             rezim = st.segmented_control(
-                "Klik do mapy", ["🚉 Stanice", "🚏 Zastávka", "◆ Průjezdní bod", "✋ Vybrat bod"], default=ss.rezim,
-                key=f"rezim_{ss.body_ver}", help="🚉 stanice (zastaví všechny vlaky podle linky) · 🚏 malá zastávka (kratší "
-                "nástupiště, levnější; typicky jen zastávkové vlaky) · ◆ průjezdní bod (trať jím povede, vlak "
-                "nezastaví) · ✋ klikem na značku bod vyberete a upravíte")
+                "Klik do mapy",
+                ["🚉 Stanice", "🚏 Zastávka", "◆ Průjezdní bod", "✋ Vybrat bod"],
+                default=ss.rezim,
+                key=f"rezim_{ss.body_ver}",
+                help="🚉 stanice (zastaví vlaky podle linky) · 🚏 malá zastávka (kratší nástupiště, levnější) · "
+                     "◆ průjezdní bod (trať jím povede, vlak nezastaví) · ✋ klikem na značku bod vyberete "
+                     "a nastavíte např. podzemní polohu a hloubku",
+            )
             ss.rezim = rezim or ss.rezim
         with c2:
             if st.button("↩️ Zpět", width="stretch", disabled=not ss.historie, help="Vrátit poslední změnu bodů"):
@@ -631,60 +780,83 @@ if karta == KARTY[0]:
                 ss.vybrany = None
                 ss.body_ver += 1
                 st.rerun()
-        if ss.presun and ss.vybrany is not None:
+        with c3:
+            if st.button("🎯 Vycentrovat", width="stretch", disabled=not P.body,
+                         help="Přiblíží mapu na zadané body trasy"):
+                _vycentruj_mapu(P.body)
+                st.rerun()
+        if ss.presun and ss.vybrany is not None and ss.vybrany < len(P.body):
             st.info(f"📍 Klikněte do mapy na nové místo pro bod **{P.body[ss.vybrany].nazev}**.")
         elif ss.rezim.startswith("✋"):
-            st.caption("Klikněte na značku bodu v mapě – vpravo se ukáže, co s ním jde udělat.")
+            st.caption("Klikněte na značku bodu v mapě – vpravo upravíte název, typ, podzemní hloubku či limit rychlosti.")
         else:
-            st.caption("Každý klik do mapy přidá bod. Program ho sám zařadí do pořadí tam, kde nejméně "
-                       "prodlouží trasu, a pojmenuje podle nejbližší obce.")
+            st.caption("Každý klik do mapy přidá bod (přiblížení mapy zůstane zachováno). Program bod sám zařadí "
+                       "do pořadí a pojmenuje podle nejbližší obce.")
 
-        if P.body:
-            center = [float(np.mean([b.lat for b in P.body])), float(np.mean([b.lon for b in P.body]))]
-        else:
-            center = [49.8, 15.5]
-        m = folium.Map(location=center, zoom_start=8, tiles=None, control_scale=True)
+        # Podkladová mapa se nepřemontuje při každém kliku – dynamické prvky jsou v feature_group_to_add,
+        # takže zoom a posun mapy zůstávají zachovány.
+        m = folium.Map(location=ss.mapa_center, zoom_start=ss.mapa_zoom, tiles=None, control_scale=True)
         folium.TileLayer("OpenStreetMap", name="Mapa OSM").add_to(m)
         folium.TileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", name="Topografická",
                          attr="© OpenTopoMap, © OpenStreetMap", max_zoom=17, show=False).add_to(m)
+        folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                         name="Satelit (Esri)", attr="Tiles © Esri", show=False).add_to(m)
+        folium.LayerControl(collapsed=True).add_to(m)
+        if ss.mapa_bounds:
+            m.fit_bounds(ss.mapa_bounds, padding=(40, 40))
+
+        fg = folium.FeatureGroup(name="Zadané body a trasa")
         if len(P.body) >= 2:
-            folium.PolyLine([[b.lat, b.lon] for b in P.body], color="#555", weight=2, dash_array="8 8").add_to(m)
+            folium.PolyLine([[b.lat, b.lon] for b in P.body], color="#555", weight=2, dash_array="8 8").add_to(fg)
         if R is not None and R.project.body == P.body:
             from planovac.geo import xy_array_to_latlon
 
             folium.PolyLine(xy_array_to_latlon(R.osa.xy[::5]), color="#c0392b", weight=4,
-                            tooltip="navržená trať").add_to(m)
+                            tooltip="navržená trať").add_to(fg)
         for i, b in enumerate(P.body, 1):
             vybran = ss.vybrany == i - 1
             okraj = "#e74c3c" if vybran else "#fff"
             vel = 32 if vybran else 26
+            border_style = "dashed" if b.je_podzemni else "solid"
             if b.je_zastavka:
-                tvar = (f"background:#27ae60;border-radius:4px;width:{vel - 2}px;height:{vel - 2}px;"
+                bg = "#6c3483" if b.je_podzemni else ("#d35400" if b.je_vyvysena else "#27ae60")
+                tvar = (f"background:{bg};border-radius:4px;width:{vel - 2}px;height:{vel - 2}px;"
                         f"line-height:{vel - 6}px")
                 obsah = str(i)
             elif b.je_stanice:
-                tvar = (f"background:#1e3c72;border-radius:50%;width:{vel}px;height:{vel}px;"
+                bg = "#6c3483" if b.je_podzemni else ("#d35400" if b.je_vyvysena else "#1e3c72")
+                tvar = (f"background:{bg};border-radius:50%;width:{vel}px;height:{vel}px;"
                         f"line-height:{vel - 4}px")
                 obsah = str(i)
             else:
                 tvar = (f"background:#f39c12;width:{vel - 4}px;height:{vel - 4}px;transform:rotate(45deg);"
                         f"line-height:{vel - 8}px")
                 obsah = f'<span style="display:inline-block;transform:rotate(-45deg)">{i}</span>'
-            folium.Marker([b.lat, b.lon], tooltip=f"{i}. {b.nazev} – {b.typ}", icon=folium.DivIcon(
-                icon_size=(vel, vel), icon_anchor=(vel // 2, vel // 2),
-                html=f'<div style="{tvar};color:#fff;border:3px solid {okraj};text-align:center;'
-                     f'font:700 13px system-ui;box-shadow:0 1px 5px rgba(0,0,0,.55);cursor:pointer">{obsah}</div>'
-            )).add_to(m)
-        folium.LayerControl(collapsed=True).add_to(m)
-        if len(P.body) >= 2:
-            m.fit_bounds([[min(b.lat for b in P.body), min(b.lon for b in P.body)],
-                          [max(b.lat for b in P.body), max(b.lon for b in P.body)]], padding=(40, 40))
-        out = st_folium(m, height=560, use_container_width=True,
-                        returned_objects=["last_clicked", "last_object_clicked"],
-                        key=f"mapa_vstup_{ss.body_ver}")
-        st.markdown('<span class="small-note">🔵 stanice · 🟩 zastávka (jen zastávkové vlaky) · 🔶 průjezdní bod (trať vede přes '
-                    'bod, vlak nezastaví) · čárkovaně spojnice v pořadí jízdy · červeně navržená trať</span>',
-                    unsafe_allow_html=True)
+            um_tip = f" · {b.popis_umisteni()}" if b.je_stanice and b.umisteni != UMISTENI_AUTO else ""
+            folium.Marker(
+                [b.lat, b.lon],
+                tooltip=f"{i}. {b.nazev} – {b.typ}{um_tip}",
+                icon=folium.DivIcon(
+                    icon_size=(vel, vel),
+                    icon_anchor=(vel // 2, vel // 2),
+                    html=f'<div style="{tvar};color:#fff;border:3px {border_style} {okraj};text-align:center;'
+                         f'font:700 13px system-ui;box-shadow:0 1px 5px rgba(0,0,0,.55);cursor:pointer">{obsah}</div>',
+                ),
+            ).add_to(fg)
+
+        out = st_folium(
+            m,
+            height=560,
+            use_container_width=True,
+            feature_group_to_add=fg,
+            returned_objects=["last_clicked", "last_object_clicked"],
+            key=f"mapa_vstup_{ss.mapa_ver}",
+        )
+        st.markdown(
+            '<span class="small-note">🔵 stanice · 🟩 zastávka · 🟣 podzemní (přerušovaný okraj) · '
+            '🟠 vyvýšená · 🔶 průjezdní bod · červeně navržená trať</span>',
+            unsafe_allow_html=True,
+        )
 
         out = out or {}
         objekt = out.get("last_object_clicked")
@@ -693,19 +865,20 @@ if karta == KARTY[0]:
         kid = (round(klik["lat"], 6), round(klik["lng"], 6)) if klik else None
         if oid and oid != ss.objekt_id:
             ss.objekt_id = oid
-            i = body_mod.nejblizsi_bod(P.body, *oid, max_m=1500)
-            if i is not None:
-                ss.vybrany, ss.presun = i, False
+            if kid:
+                ss.klik_id = kid          # klik na značku zároveň neaktivuje přidání nového bodu
+            i_hit = body_mod.nejblizsi_bod(P.body, *oid, max_m=1500)
+            if i_hit is not None:
+                ss.vybrany, ss.presun = i_hit, False
                 ss.rezim = "✋ Vybrat bod"
                 ss.body_ver += 1
                 st.rerun()
         elif kid and kid != ss.klik_id:
             ss.klik_id = kid
             lat, lon = kid
-            if ss.presun and ss.vybrany is not None:
+            if ss.presun and ss.vybrany is not None and ss.vybrany < len(P.body):
                 nove = list(P.body)
-                b = nove[ss.vybrany]
-                nove[ss.vybrany] = Bod(b.nazev, round(lat, 5), round(lon, 5), b.typ, b.max_rychlost_kmh)
+                nove[ss.vybrany] = dc_replace(nove[ss.vybrany], lat=round(lat, 5), lon=round(lon, 5))
                 ss.presun = False
                 zmen_body(nove, ss.vybrany)
             elif not ss.rezim.startswith("✋"):
@@ -715,19 +888,77 @@ if karta == KARTY[0]:
 
                 with st.spinner("Přidávám bod …"):
                     obec = nejblizsi_obec(lat, lon)
-                nove, i = body_mod.pridej(P.body, lat, lon, typ, obec=obec)
-                zmen_body(nove, i)
+                nove, i_new = body_mod.pridej(P.body, lat, lon, typ, obec=obec)
+                zmen_body(nove, i_new)
 
     with right:
         if ss.vybrany is not None and ss.vybrany < len(P.body):
             i = ss.vybrany
             b = P.body[i]
             with st.container(border=True):
-                st.markdown(f"**{'🚏' if b.je_zastavka else '🚉' if b.je_stanice else '🔶'} Vybraný bod {i + 1}:** "
-                            f"{b.lat:.5f}, {b.lon:.5f} · {b.typ}")
-                novy_nazev = st.text_input("Název", b.nazev, key=f"vyb_nazev_{ss.body_ver}")
+                ik = "🚏" if b.je_zastavka else ("🚉" if b.je_stanice else "🔶")
+                st.markdown(f"**{ik} Vybraný bod {i + 1}:** {b.lat:.5f}, {b.lon:.5f} · {b.typ}")
+                novy_nazev = st.text_input("Název", b.nazev, key=f"vyb_nazev_{i}_{ss.body_ver}")
                 if novy_nazev != b.nazev:
-                    P.body[i] = Bod(novy_nazev, b.lat, b.lon, b.typ, b.max_rychlost_kmh)
+                    stary_nazev = b.nazev
+                    P.body[i] = dc_replace(b, nazev=novy_nazev)
+                    b = P.body[i]
+                    _prejmenuj_v_linkach(stary_nazev, novy_nazev)
+
+                # Výškové umístění stanice / zastávky (podzemní, vyvýšená, povrchová, auto)
+                if b.je_stanice:
+                    um_popis = {
+                        UMISTENI_AUTO: "Automaticky",
+                        UMISTENI_POVRCH: "Povrchová (0 m)",
+                        UMISTENI_PODZEMNI: "⬇️ Podzemní",
+                        UMISTENI_VYVYSENA: "⬆️ Vyvýšená",
+                    }
+                    um_new = st.selectbox(
+                        "Výškové umístění stanice / zastávky",
+                        list(UMISTENI_TYPY),
+                        index=list(UMISTENI_TYPY).index(b.umisteni) if b.umisteni in UMISTENI_TYPY else 0,
+                        format_func=um_popis.get,
+                        key=f"vyb_um_{i}_{ss.body_ver}",
+                        help="Automaticky = niveleta rozhodne podle ceny · Podzemní = stanice/zastávka pod terénem "
+                             "v zadané hloubce (trať přichází v tunelu bez bourání domů nad ní) · Vyvýšená = na estakádě.",
+                    )
+                    hl_new = b.hloubka_m
+                    if um_new == UMISTENI_PODZEMNI:
+                        vychozi_hl = float(b.hloubka_m if (b.umisteni == UMISTENI_PODZEMNI and b.hloubka_m)
+                                           else VYCHOZI_HLOUBKA_PODZEMNI_M)
+                        hl_new = float(st.slider(
+                            "Hloubka pod terénem [m]",
+                            min_value=5.0,
+                            max_value=80.0,
+                            value=float(np.clip(vychozi_hl, 5.0, 80.0)),
+                            step=1.0,
+                            format="%.0f m",
+                            key=f"vyb_hl_{i}_{ss.body_ver}",
+                            help="Hloubka kolejí pod povrchem terénu. Od 12 m hloubky se stanice řeší jako ražená "
+                                 "podzemní (bez povrchových demolic), mělčí jako hloubená.",
+                        ))
+                        typ_podz = "ražená podzemní (0 demolic na povrchu)" if hl_new >= P.navrh.hloubka_tunelu_pod_mestem_m else "hloubená podzemní"
+                        st.caption(f"⬇️ Koleje **−{hl_new:.0f} m pod terénem** ({typ_podz}).")
+                    elif um_new == UMISTENI_VYVYSENA:
+                        vychozi_vy = float(b.hloubka_m if (b.umisteni == UMISTENI_VYVYSENA and b.hloubka_m)
+                                           else VYCHOZI_VYSKA_VYVYSENA_M)
+                        hl_new = float(st.slider(
+                            "Výška nad terénem [m]",
+                            min_value=4.0,
+                            max_value=50.0,
+                            value=float(np.clip(vychozi_vy, 4.0, 50.0)),
+                            step=1.0,
+                            format="+%.0f m",
+                            key=f"vyb_vy_{i}_{ss.body_ver}",
+                        ))
+                        st.caption(f"⬆️ Koleje **+{hl_new:.0f} m nad terénem** (stanice na estakádě).")
+                    else:
+                        hl_new = None
+                    if um_new != b.umisteni or hl_new != b.hloubka_m:
+                        P.body[i] = dc_replace(b, umisteni=um_new, hloubka_m=hl_new)
+                        b = P.body[i]
+                        st.rerun()
+
                 if i < len(P.body) - 1:
                     lv = st.number_input("Max. rychlost k dalšímu bodu [km/h] (0 = globální)", min_value=0,
                                          max_value=int(P.navrh.rychlost_kmh), step=5,
@@ -736,7 +967,7 @@ if karta == KARTY[0]:
                                               "v něm se zmenší i nejmenší povolený poloměr oblouků.")
                     nv = float(lv) if lv >= 40 else None
                     if nv != b.max_rychlost_kmh:
-                        P.body[i] = Bod(P.body[i].nazev, b.lat, b.lon, b.typ, nv)
+                        P.body[i] = dc_replace(P.body[i], max_rychlost_kmh=nv)
                 c = st.columns(3)
                 if c[0].button("🔁 Změnit typ", width="stretch", help="stanice → zastávka → průjezdní bod"):
                     zmen_body(body_mod.prepni_typ(P.body, i), i)
@@ -775,54 +1006,128 @@ if karta == KARTY[0]:
                                         (c3, TYP_PRUJEZD, "🔶 Průjezdní")):
                     if col.button(popis, width="stretch", key=f"hl_{typ}"):
                         nazev = vysl["nazev"].split(",")[0]
-                        nove, i = body_mod.pridej(P.body, vysl["lat"], vysl["lon"], typ,
-                                                  nazev=nazev if typ == TYP_STANICE else None, obec=nazev)
+                        nove, i_new = body_mod.pridej(P.body, vysl["lat"], vysl["lon"], typ,
+                                                      nazev=nazev if typ == TYP_STANICE else None, obec=nazev)
                         ss.hledani = []
-                        zmen_body(nove, i)
+                        zmen_body(nove, i_new, vycentrovat=len(nove) <= 2)
 
-        st.markdown("**Body trasy** (v pořadí jízdy; lze přímo editovat, mazat i přidávat řádky)")
-        LIM = "Max. rychlost k dalšímu bodu [km/h]"
-        df = pd.DataFrame([{"Název": b.nazev, "Typ": b.typ, "Šířka (lat)": b.lat, "Délka (lon)": b.lon,
-                            LIM: b.max_rychlost_kmh} for b in P.body])
+        with st.expander("📥 Importovat body z GPX / KML (např. z Mapy.cz)"):
+            gpx_up = st.file_uploader("Soubor GPX nebo KML", type=["gpx", "kml"], key=f"gpx_up_{ss.body_ver}")
+            if gpx_up is not None and st.button("Načíst body ze souboru", width="stretch"):
+                try:
+                    imp_body = body_mod.import_gpx_kml(gpx_up.getvalue(), gpx_up.name)
+                    zmen_body(imp_body, None, vycentrovat=True)
+                except Exception as e:
+                    st.error(f"Import selhal: {e}")
+
+        st.markdown("**Body trasy** (v pořadí jízdy; lze přímo editovat včetně podzemních stanic a hloubky)")
+        LIM = "Max. rychl. [km/h]"
+        HL = "Hloubka/výška [m]"
+        df = pd.DataFrame([{
+            "Název": b.nazev,
+            "Typ": b.typ,
+            "Umístění": b.umisteni if b.je_stanice else UMISTENI_AUTO,
+            HL: b.hloubka_m if b.je_stanice else None,
+            LIM: b.max_rychlost_kmh,
+            "Šířka (lat)": b.lat,
+            "Délka (lon)": b.lon,
+        } for b in P.body])
         if df.empty:
-            df = pd.DataFrame(columns=["Název", "Typ", "Šířka (lat)", "Délka (lon)", LIM])
+            df = pd.DataFrame(columns=["Název", "Typ", "Umístění", HL, LIM, "Šířka (lat)", "Délka (lon)"])
         df[LIM] = pd.to_numeric(df[LIM], errors="coerce")
+        df[HL] = pd.to_numeric(df[HL], errors="coerce")
         ed = st.data_editor(
-            df, num_rows="dynamic", hide_index=False, width="stretch", key=f"body_editor_{st.session_state.body_ver}",
+            df,
+            num_rows="dynamic",
+            hide_index=False,
+            width="stretch",
+            key=f"body_editor_{st.session_state.body_ver}",
             column_config={
                 "Typ": st.column_config.SelectboxColumn(options=list(TYPY_BODU), default=TYP_STANICE, required=True),
+                "Umístění": st.column_config.SelectboxColumn(
+                    options=list(UMISTENI_TYPY),
+                    default=UMISTENI_AUTO,
+                    help="auto = výškové řešení rozhodne samo · povrchová · podzemní · vyvýšená",
+                ),
+                HL: st.column_config.NumberColumn(
+                    format="%.0f",
+                    min_value=3,
+                    max_value=150,
+                    step=1,
+                    help="Pro podzemní stanici/zastávku: hloubka pod terénem [m] (zadání čísla u ‚auto‘ ji rovnou "
+                         "přepne na podzemní). Pro vyvýšenou: výška nad terénem [m].",
+                ),
+                LIM: st.column_config.NumberColumn(
+                    format="%d",
+                    min_value=40,
+                    max_value=int(P.navrh.rychlost_kmh),
+                    step=5,
+                    help="Ruční limit rychlosti úseku od tohoto bodu k dalšímu (prázdné = globální rychlost "
+                         f"{P.navrh.rychlost_kmh:.0f} km/h).",
+                ),
                 "Šířka (lat)": st.column_config.NumberColumn(format="%.5f", min_value=-90, max_value=90),
                 "Délka (lon)": st.column_config.NumberColumn(format="%.5f", min_value=-180, max_value=180),
-                LIM: st.column_config.NumberColumn(
-                    format="%d", min_value=40, max_value=int(P.navrh.rychlost_kmh), step=5,
-                    help="Ruční limit rychlosti úseku od tohoto bodu k dalšímu (prázdné = globální návrhová rychlost "
-                         f"{P.navrh.rychlost_kmh:.0f} km/h). V úseku se zmenší i nejmenší povolený poloměr oblouku."),
-            })
+            },
+        )
         nove = []
         for _, row in ed.iterrows():
             if pd.isna(row["Šířka (lat)"]) or pd.isna(row["Délka (lon)"]):
                 continue
-            nove.append(Bod(str(row["Název"] or "Bod"), float(row["Šířka (lat)"]), float(row["Délka (lon)"]),
-                            row["Typ"] if row["Typ"] in TYPY_BODU else TYP_STANICE,
-                            None if pd.isna(row[LIM]) else float(row[LIM])))
+            typ_r = row["Typ"] if row["Typ"] in TYPY_BODU else TYP_STANICE
+            um_r = row["Umístění"] if row["Umístění"] in UMISTENI_TYPY else UMISTENI_AUTO
+            hl_r = None if pd.isna(row[HL]) else float(row[HL])
+            if typ_r == TYP_PRUJEZD:
+                um_r, hl_r = UMISTENI_AUTO, None
+            elif hl_r is not None and um_r == UMISTENI_AUTO:
+                um_r = UMISTENI_PODZEMNI
+            elif um_r == UMISTENI_PODZEMNI and hl_r is None:
+                hl_r = VYCHOZI_HLOUBKA_PODZEMNI_M
+            elif um_r == UMISTENI_VYVYSENA and hl_r is None:
+                hl_r = VYCHOZI_VYSKA_VYVYSENA_M
+            elif um_r in (UMISTENI_AUTO, UMISTENI_POVRCH):
+                hl_r = None
+            nove.append(Bod(
+                str(row["Název"] or "Bod"),
+                float(row["Šířka (lat)"]),
+                float(row["Délka (lon)"]),
+                typ_r,
+                None if pd.isna(row[LIM]) else float(row[LIM]),
+                um_r,
+                hl_r,
+            ))
         if nove != P.body:
+            # synchronizace přejmenování stanic v linkách, pokud se nezměnil počet bodů
+            if len(nove) == len(P.body):
+                for stary_b, novy_b in zip(P.body, nove):
+                    if stary_b.nazev != novy_b.nazev:
+                        _prejmenuj_v_linkach(stary_b.nazev, novy_b.nazev)
             ss.historie = (ss.historie + [copy.deepcopy(P.body)])[-30:]
             P.body = nove
+            if ss.vybrany is not None and ss.vybrany >= len(nove):
+                ss.vybrany = None
+            st.rerun()
 
         c1, c2 = st.columns(2)
         if c1.button("⇅ Obrátit směr", width="stretch", disabled=len(P.body) < 2):
-            zmen_body(list(reversed(P.body)))
+            zmen_body(body_mod.obrat_smer(P.body))
         if c2.button("🗑️ Smazat vše", width="stretch", disabled=not P.body):
             zmen_body([])
 
         if len(P.body) >= 2:
             xy = [to_xy(b.lon, b.lat) for b in P.body]
             d = [float(np.hypot(b[0] - a[0], b[1] - a[1])) / 1000 for a, b in zip(xy[:-1], xy[1:])]
+            n_podz = sum(b.je_podzemni for b in P.body)
+            n_vyv = sum(b.je_vyvysena for b in P.body)
+            extra_st = ""
+            if n_podz:
+                extra_st += f", podzemních: {n_podz}"
+            if n_vyv:
+                extra_st += f", vyvýšených: {n_vyv}"
             st.info(f"Vzdušnou čarou přes všechny body: **{sum(d):.1f} km** "
                     f"(max. délka trati ≈ {sum(d) * (1 + P.navrh.max_prodlouzeni_pct / 100):.1f} km). "
                     f"Stanic: {sum(b.typ == TYP_STANICE for b in P.body)}, zastávek: "
                     f"{sum(b.je_zastavka for b in P.body)}, průjezdních bodů: "
-                    f"{sum(b.typ == TYP_PRUJEZD for b in P.body)}.")
+                    f"{sum(b.typ == TYP_PRUJEZD for b in P.body)}{extra_st}.")
         for ch in P.validate():
             st.warning(ch)
 
@@ -864,17 +1169,33 @@ if karta == KARTY[1]:
                f"bez zastavení {fmt_cas(S['express_s'])}")
         metric(c[3], "Průměrná rychlost", f"{S['prumerna_kmh']:.0f} km/h", f"max. sklon {S['max_sklon']:.1f} ‰")
         c = st.columns(6)
+        metric(c[0], "Tunely", f"{S['tunely_ks'] + S['hloubene_ks']} ks", f"{S['tunely_km'] + S['hloubene_km']:.2f} km")
+        metric(c[1], "Estakády a mosty", f"{S['estakady_ks'] + S['mosty_ks']} ks",
+               f"{S['estakady_km'] + S['mosty_km']:.2f} km")
+        metric(c[2], "Demolice budov", f"{S['demolice']}", f"{S['hluk_budovy']} budov do 100 m")
+        metric(c[3], "Zemní práce", f"{S['nasyp_mil_m3'] + S['vykop_mil_m3']:.1f} mil. m³",
+               f"násypy {S['nasyp_mil_m3']:.1f} / výkopy {S['vykop_mil_m3']:.1f}")
+        metric(c[4], "Snížená rychlost", f"{S['omezeni_ks']} úseků", f"{S['omezeni_km']:.1f} km"
+               + (f" · ušetří {S['omezeni_uspora_mil']:,.0f} mil.".replace(",", " ") if S["omezeni_ks"] else ""))
         metric(c[5], "Souběh", f"{S['soubeh_zel_km'] + S['soubeh_sil_km']:.1f} km",
                f"trať {S['soubeh_zel_km']:.1f} / silnice {S['soubeh_sil_km']:.1f} · −{S['sleva_soubeh_mil']:,.0f} mil."
                .replace(",", " "))
-        metric(c[4], "Snížená rychlost", f"{S['omezeni_ks']} úseků", f"{S['omezeni_km']:.1f} km"
-               + (f" · ušetří {S['omezeni_uspora_mil']:,.0f} mil.".replace(",", " ") if S['omezeni_ks'] else ""))
-        metric(c[0], "Tunely", f"{S['tunely_ks'] + S['hloubene_ks']} ks", f"{S['tunely_km'] + S['hloubene_km']:.2f} km")
-        metric(c[1], "Estakády a mosty", f"{S['estakady_ks'] + S['mosty_ks']} ks",
-                    f"{S['estakady_km'] + S['mosty_km']:.2f} km")
-        metric(c[2], "Demolice budov", f"{S['demolice']}", f"{S['hluk_budovy']} budov do 100 m")
-        metric(c[3], "Zemní práce", f"{S['nasyp_mil_m3'] + S['vykop_mil_m3']:.1f} mil. m³",
-                    f"násypy {S['nasyp_mil_m3']:.1f} / výkopy {S['vykop_mil_m3']:.1f}")
+
+        # Rychlé uložení do porovnání variant
+        pc1, pc2, pc3 = st.columns([3, 1.5, 1.5])
+        vlastni_nazev_var = pc1.text_input(
+            "Název pro porovnání variant",
+            value="",
+            placeholder="volitelný popisek varianty (např. „Podzemní Brno −25 m“)",
+            label_visibility="collapsed",
+            key=f"snimek_nazev_{id(R)}",
+        )
+        if pc2.button("📌 Uložit do porovnání", width="stretch",
+                      help="Přidá tento výsledek na kartu ⚖️ Porovnání pro srovnání s jinými variantami"):
+            sn = _uloz_snimek_varianty(R, nazev=vlastni_nazev_var or None)
+            st.toast(f"Varianta „{sn.nazev}“ uložena do porovnání ({len(st.session_state.snimky_variant)} celkem).", icon="📌")
+        pc3.caption(f"⚖️ V porovnání: **{len(st.session_state.snimky_variant)}** variant")
+
         if R.varovani:
             with st.expander(f"⚠️ Upozornění k výpočtu ({len(R.varovani)})", expanded=len(R.varovani) <= 3):
                 for wmsg in R.varovani:
@@ -895,7 +1216,7 @@ if karta == KARTY[1]:
         except Exception as e_mapa:           # noqa: BLE001 – místo bílé obrazovky ukázat důvod
             diagnostika.zapis_vyjimku("mapa výsledku")
             st.error(f"Mapu se nepodařilo vykreslit: {e_mapa}")
-        st.caption(f"Výpočet trval {R.trvani_s:.0f} s · rastr {R.grid.ncols} × {R.grid.nrows} buněk po {R.grid.res:.0f} m "
+        st.caption(f"Výpočet trval {R.trvani_s:.1f} s · rastr {R.grid.ncols} × {R.grid.nrows} buněk po {R.grid.res:.0f} m "
                    "· v mapě lze přepínat podklady i vrstvy (vpravo nahoře), včetně nákladové mapy.")
 
 if karta == KARTY[2]:
@@ -904,6 +1225,8 @@ if karta == KARTY[2]:
     else:
         st.subheader("Podélný profil")
         st.plotly_chart(vysl_cache("fig_profil", lambda: report.fig_profil(R)), width="stretch", key="pl_profil")
+        st.subheader("📍 Stanice a zastávky – výškové umístění")
+        st.dataframe(report.tab_stanice(R), hide_index=True, width="stretch")
         st.subheader("Sklony nivelety")
         st.plotly_chart(vysl_cache("fig_sklon", lambda: report.fig_sklon(R)), width="stretch", key="pl_sklon")
         st.subheader("Rychlostní profil")
@@ -920,7 +1243,7 @@ if karta == KARTY[3]:
             st.subheader("Rozdělení délky trati")
             st.dataframe(report.tab_useky_typy(R), hide_index=True, width="stretch")
         with c2:
-            st.plotly_chart(report.fig_objekty(R), width="stretch", key="pl_objekty")
+            st.plotly_chart(vysl_cache("fig_objekty", lambda: report.fig_objekty(R)), width="stretch", key="pl_objekty")
         st.subheader("🏙️ Varianty koridoru: obchvat měst × tunel pod městem")
         if len(R.varianty) > 1:
             st.dataframe(report.tab_varianty(R), hide_index=True, width="stretch")
@@ -978,9 +1301,10 @@ if karta == KARTY[4]:
         metric(c[0], "Celkem vč. rezerv", f"{R.rozpocet.celkem_mil / 1000:.2f} mld. Kč")
         metric(c[1], "Přímé náklady", f"{R.rozpocet.primé_naklady_mil / 1000:.2f} mld. Kč")
         metric(c[2], "Na kilometr", f"{R.rozpocet.na_km_mil:.0f} mil. Kč/km")
-        st.plotly_chart(report.fig_rozpocet(R), width="stretch", key="pl_rozpocet")
+        st.plotly_chart(vysl_cache("fig_rozpocet", lambda: report.fig_rozpocet(R)), width="stretch", key="pl_rozpocet")
         st.dataframe(report.tab_rozpocet(R), hide_index=True, width="stretch")
-        st.caption("Ceny jsou orientační (±40 %), vhodné pro porovnání variant. Jednotkové ceny lze upravit vlevo.")
+        st.caption("Ceny jsou orientační (±40 %), vhodné pro porovnání variant. Jednotkové ceny lze upravit na kartě 🎛️ Koeficienty.")
+
 
 @st.fragment
 def auto_sekce_gui(R, RJ, J):
@@ -1026,6 +1350,7 @@ def auto_sekce_gui(R, RJ, J):
     for w_ in R.auto_varovani:
         st.warning(w_)
 
+
 if karta == KARTY[5]:
     if R is None:
         _no_result()
@@ -1047,9 +1372,8 @@ if karta == KARTY[5]:
             volby = [R.project.vlak.nazev] + volby
         c1, c2 = st.columns(2)
         vyber = c1.selectbox("Vlak", volby, index=volby.index(R.project.vlak.nazev))
-        lin_nazvy = [li.nazev for li in P.linky]
-        vyber_l = c2.selectbox("Linka", lin_nazvy)
-        J = jizda_pro(R, vyber, P.linky[lin_nazvy.index(vyber_l)])
+        vyber_li = c2.selectbox("Linka", list(range(len(P.linky))), format_func=lambda idx: P.linky[idx].nazev)
+        J = jizda_pro(R, vyber, P.linky[vyber_li])
         c = st.columns(3)
         metric(c[0], "Celková jízdní doba", fmt_cas(J.celkem_s))
         metric(c[1], "Zastavení", f"{sum(1 for x in J.jizdni_rad[1:-1] if x[3])}")
@@ -1075,43 +1399,162 @@ if karta == KARTY[5]:
         st.subheader("Porovnání vlaků (všechny zastávky / bez zastavení)")
         st.dataframe(report.tab_porovnani_vlaku(R), hide_index=True, width="stretch")
 
+
+# ========================================================================= tab: porovnání variant
+
 if karta == KARTY[6]:
-    koeficienty_tab()
+    from planovac import varianty as var_mod
+
+    snimky = st.session_state.snimky_variant
+    h1, h2 = st.columns([3, 1.5])
+    h1.markdown("Srovnejte více spočítaných variant vedle sebe – např. **povrchová vs. podzemní stanice**, "
+                "**200 vs. 320 km/h** nebo **12,5 ‰ vs. 25 ‰** – na jedné mapě i v jednom profilu.")
+    st.session_state.auto_porovnani = h2.checkbox(
+        "Automaticky ukládat každý výpočet",
+        value=st.session_state.get("auto_porovnani", True),
+        help="Po každém dokončeném výpočtu automaticky přidá lehký snímek do porovnání.",
+    )
+    if not snimky:
+        st.info("Zatím tu není žádná uložená varianta. Spočítejte trasu (výsledek se uloží automaticky), "
+                "pak upravte parametry – např. přepněte stanici na **podzemní** nebo změňte rychlost – a spočítejte ji znovu.")
+        if R is not None and st.button("📌 Přidat aktuální výsledek do porovnání", type="primary"):
+            _uloz_snimek_varianty(R)
+            st.rerun()
+    else:
+        c_top = st.columns([2.5, 1.2, 1.2])
+        zaklad_idx = c_top[0].selectbox(
+            "Výchozí varianta pro rozdíly (Δ)",
+            list(range(len(snimky))),
+            format_func=lambda idx: snimky[idx].nazev,
+            key="porovnani_zaklad",
+        )
+        df_por = var_mod.tab_porovnani(snimky, zaklad_idx)
+        c_top[1].download_button(
+            "⬇️ Porovnání CSV",
+            df_por.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+            "porovnani_variant.csv",
+            "text/csv",
+            width="stretch",
+        )
+        if c_top[2].button("🗑️ Vyčistit vše", width="stretch"):
+            st.session_state.snimky_variant = []
+            st.rerun()
+
+        st.subheader("Srovnávací tabulka")
+        st.dataframe(df_por, hide_index=True, width="stretch")
+
+        por_sig = tuple((id(s), s.nazev) for s in snimky)
+        por_cache = st.session_state.setdefault("porovnani_cache", {})
+        if por_cache.get("_sig") != por_sig:
+            por_cache.clear()
+            por_cache["_sig"] = por_sig
+
+        st.subheader("🗺️ Společná mapa všech variant")
+        try:
+            if "mapa_html" not in por_cache:
+                por_cache["mapa_html"] = var_mod.mapa_porovnani(snimky).get_root().render()
+                por_cache["mapa_url"] = mapa_do_souboru(por_cache["mapa_html"], prefix="porovnani")
+            por_html_mapa = por_cache["mapa_html"]
+            por_url = por_cache["mapa_url"]
+            if por_url and hasattr(st, "iframe"):
+                st.iframe(por_url, height=580)
+                st.markdown(f"[↗ Otevřít srovnávací mapu v novém okně]({por_url})")
+            elif hasattr(st, "iframe"):
+                st.iframe(por_html_mapa, height=580)
+            else:
+                components.html(por_html_mapa, height=580)
+        except Exception as e_pm:  # noqa: BLE001
+            st.error(f"Srovnávací mapu se nepodařilo vykreslit: {e_pm}")
+
+        st.subheader("📈 Porovnání podélných profilů (nivelet)")
+        st.plotly_chart(var_mod.fig_profily_porovnani(snimky), width="stretch", key="pl_por_profily")
+
+        st.subheader("💰 Porovnání nákladů po kategoriích")
+        st.plotly_chart(var_mod.fig_ceny_porovnani(snimky), width="stretch", key="pl_por_ceny")
+
+        with st.expander("🔧 Správa uložených variant a export HTML"):
+            html_klic = ("html", zaklad_idx)
+            if html_klic not in por_cache:
+                por_cache[html_klic] = var_mod.porovnani_html(snimky, zaklad_idx).encode("utf-8")
+            st.download_button(
+                "📄 Stáhnout srovnávací HTML report",
+                por_cache[html_klic],
+                "porovnani_variant.html",
+                "text/html",
+            )
+            smaz_v = None
+            prejmenovano = False
+            for idx, sn in enumerate(snimky):
+                vc1, vc2, vc3, vc4 = st.columns([3, 2.5, 1.3, 0.8])
+                nn = vc1.text_input(f"Varianta {idx + 1}", sn.nazev, label_visibility="collapsed",
+                                    key=f"var_nm_{idx}_{len(snimky)}")
+                if nn and nn != sn.nazev:
+                    sn.nazev = nn
+                    prejmenovano = True
+                vc2.caption(f"{sn.cas_vypoctu} · {sn.parametry}")
+                if vc3.button("↩️ Načíst zadání", key=f"var_load_{idx}", width="stretch",
+                              help="Obnoví parametry a body této varianty do editoru"):
+                    _set_project(Project.from_yaml(sn.projekt_yaml))
+                    st.session_state["karta"] = KARTY[0]
+                    st.rerun()
+                if vc4.button("🗑️", key=f"var_del_{idx}", width="stretch"):
+                    smaz_v = idx
+            if smaz_v is not None:
+                snimky.pop(smaz_v)
+                st.rerun()
+            elif prejmenovano:
+                st.rerun()
 
 if karta == KARTY[7]:
+    koeficienty_tab()
+
+if karta == KARTY[8]:
     if R is None:
         _no_result()
     else:
-        stem = R.project.nazev.lower().replace(" ", "_")[:40]
-        html_rep = report.to_html_report(R)
+        stem = bezpecny_nazev_souboru(R.project.nazev)
+        # Všechny exporty jsou kešované na aktuální výsledek – kliknutí na libovolné tlačítko je okamžité
+        with st.spinner("Připravuji exporty …"):
+            html_rep = vysl_cache("exp_html", lambda: report.to_html_report(R))
+            geojson_txt = vysl_cache("exp_geojson", lambda: report.to_geojson(R))
+            kml_txt = vysl_cache("exp_kml", lambda: report.to_kml(R))
+            csv_txt = vysl_cache("exp_csv", lambda: report.to_csv(R))
+            yaml_txt = vysl_cache("exp_yaml", lambda: R.project.to_yaml())
+            souhrn_txt = vysl_cache("exp_souhrn", lambda: report.souhrn_text(R))
+
+            def _build_zip():
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("report.html", html_rep)
+                    zf.writestr("trasa.geojson", geojson_txt)
+                    zf.writestr("trasa.kml", kml_txt)
+                    zf.writestr("profil.csv", csv_txt.encode("utf-8-sig"))
+                    zf.writestr("projekt.yaml", yaml_txt)
+                    zf.writestr("souhrn.txt", souhrn_txt)
+                return buf.getvalue()
+
+            zip_bytes = vysl_cache("exp_zip", _build_zip)
+
         c = st.columns(3)
         c[0].download_button("📄 HTML report", html_rep.encode("utf-8"), f"{stem}_report.html", "text/html",
                              width="stretch")
-        c[1].download_button("🗺️ GeoJSON", report.to_geojson(R).encode("utf-8"), f"{stem}.geojson",
+        c[1].download_button("🗺️ GeoJSON", geojson_txt.encode("utf-8"), f"{stem}.geojson",
                              "application/geo+json", width="stretch")
-        c[2].download_button("🌍 KML (Google Earth)", report.to_kml(R).encode("utf-8"), f"{stem}.kml",
+        c[2].download_button("🌍 KML (Google Earth)", kml_txt.encode("utf-8"), f"{stem}.kml",
                              "application/vnd.google-earth.kml+xml", width="stretch")
         c = st.columns(3)
-        c[0].download_button("📊 Profil CSV (Excel)", report.to_csv(R).encode("utf-8-sig"), f"{stem}_profil.csv",
+        c[0].download_button("📊 Profil CSV (Excel)", csv_txt.encode("utf-8-sig"), f"{stem}_profil.csv",
                              "text/csv", width="stretch")
-        c[1].download_button("⚙️ Projekt YAML", R.project.to_yaml().encode("utf-8"), f"{stem}.yaml", "text/yaml",
+        c[1].download_button("⚙️ Projekt YAML", yaml_txt.encode("utf-8"), f"{stem}.yaml", "text/yaml",
                              width="stretch")
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr("report.html", html_rep)
-            z.writestr("trasa.geojson", report.to_geojson(R))
-            z.writestr("trasa.kml", report.to_kml(R))
-            z.writestr("profil.csv", report.to_csv(R).encode("utf-8-sig"))
-            z.writestr("projekt.yaml", R.project.to_yaml())
-            z.writestr("souhrn.txt", report.souhrn_text(R))
-        c[2].download_button("📦 Vše v ZIP", buf.getvalue(), f"{stem}.zip", "application/zip", width="stretch",
+        c[2].download_button("📦 Vše v ZIP", zip_bytes, f"{stem}.zip", "application/zip", width="stretch",
                              type="primary")
         if st.button("💾 Uložit výstupy do složky vystupy/"):
             files = report.export_all(R, OUTPUT_DIR / stem)
             st.success(f"Uloženo do {files['report'].parent}")
         st.subheader("Souhrn")
-        st.code(report.souhrn_text(R), language=None)
+        st.code(souhrn_txt, language=None)
 
-if karta == KARTY[8]:
+if karta == KARTY[9]:
     navod = ROOT / "docs" / "NAVOD.md"
     st.markdown(navod.read_text(encoding="utf-8") if navod.exists() else "Návod nenalezen (docs/NAVOD.md).")

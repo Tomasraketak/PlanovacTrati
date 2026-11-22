@@ -65,11 +65,40 @@ def vlakna(n: int):
 
 
 def map_procesy(ex):
-    """Vrátí ``map_fn(fn, ulohy, lams)`` pro ``corridor.find_segment`` (None = sériově)."""
+    """Vrátí ``map_fn(fn, ulohy, lams)`` pro ``corridor.find_segment`` (None = sériově).
+
+    Velká pole ``ulohy.c`` se při více λ sdílejí přes ``SharedMemory`` (bez opakovaného picklování desítek MB).
+    """
     if ex is None:
         return None
+    from dataclasses import replace as dc_replace
+    from multiprocessing.shared_memory import SharedMemory
+    import numpy as np
 
     def map_fn(fn, ulohy, lams):
+        c = getattr(ulohy, "c", None)
+        if isinstance(c, np.ndarray) and len(lams) > 1 and c.nbytes >= 1_000_000:
+            shm = None
+            try:
+                shm = SharedMemory(create=True, size=c.nbytes)
+                buf = np.ndarray(c.shape, dtype=c.dtype, buffer=shm.buf)
+                buf[:] = c
+                lehke = dc_replace(ulohy, c=(shm.name, c.shape, str(c.dtype)))
+                return list(ex.map(fn, [lehke] * len(lams), lams))
+            except Exception:  # noqa: BLE001 – záloha bez sdílené paměti
+                pass
+            finally:
+                if shm is not None:
+                    try:
+                        shm.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        shm.unlink()
+                    except Exception:  # noqa: BLE001
+                        pass
         return list(ex.map(fn, [ulohy] * len(lams), lams))
 
+    map_fn.workers = getattr(ex, "_max_workers", 1)
     return map_fn
+

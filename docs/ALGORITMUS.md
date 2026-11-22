@@ -79,8 +79,12 @@ ve stanicích srovná do vodorovné a znovu se vynutí max. sklon.
   **J = cena + penalizace demolic + hodnota minuty × jízdní doba**.
 - Ve výškovém řešení mají povrchové varianty v zástavbě příplatek (vykoupení území), a tunel je tam dovolen už od
   menší hloubky (12 m). Tím se tunel vyplatí i tehdy, když ho nevyžaduje výškový profil.
-- **Stanice** (váha 1) a **zastávky** (váha 0,25): nástupiště vodorovně, hloubka pod terénem ≤ 15 m, příplatek
-  `podzemní_stanice_mil_m × váha × hloubka`.
+- **Stanice** (váha 1) a **zastávky** (váha 0,25): nástupiště vodorovně. V režimu `auto` je hloubka pod terénem
+  omezena globálním limitem (výchozích 15 m); u každé stanice či zastávky lze ale samostatně vynutit režim
+  `povrchová` (0 m), `podzemní` (3–150 m pod terénem; kolem ní vzniká v nákladové mapě bezdemoliční tunelová zóna
+  a klasifikuje se jako ražený či hloubený tunel) nebo `vyvýšená` (na estakádě). Příplatek podzemní stanice je
+  `podzemní_stanice_mil_m × váha × hloubka`. Obousměrná projekce obálky po vyhlazení zaručí dodržení max. sklonu
+  i zadaných výškových kotev.
 
 ## 6c. Paralelní výpočet
 Koridory jednotlivých úseků běží souběžně a hledání délkově omezené trasy (λ) se řeší po vlnách (8 + 6 hodnot λ

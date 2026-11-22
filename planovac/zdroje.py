@@ -47,6 +47,18 @@ def _get(url: str, **kw):
     raise ZdrojError(f"Overture Maps nedostupné: {last}")
 
 
+import os
+
+
+def _zapis_text_atomicky(path, text: str) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
 def vydani() -> str:
     """Poslední vydání Overture (cache na disku; při chybě poslední známé)."""
     f = cache_dir("overture") / "vydani.json"
@@ -60,7 +72,7 @@ def vydani() -> str:
         x = _get(BUCKET, params={"list-type": 2, "prefix": "release/", "delimiter": "/"}).text
         v = sorted(re.findall(r"release/([0-9][^/]+)/", x))
         if v:
-            f.write_text(json.dumps({"vydani": v[-1], "cas": time.time()}), encoding="utf-8")
+            _zapis_text_atomicky(f, json.dumps({"vydani": v[-1], "cas": time.time()}))
             return v[-1]
     except ZdrojError:
         pass
@@ -77,6 +89,12 @@ class _RangeFile:
         self.s = requests.Session()
         self.s.headers["User-Agent"] = USER_AGENT
         self.size = size if size is not None else int(self.s.head(url, timeout=60).headers["Content-Length"])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
 
     def seek(self, o, w=0):
         self.pos = {0: o, 1: self.pos + o, 2: self.size + o}[w]
@@ -98,7 +116,12 @@ class _RangeFile:
         pass
 
     def close(self):
-        pass
+        if not self.closed:
+            self.closed = True
+            try:
+                self.s.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def read(self, n=-1):
         if n is None or n < 0 or self.pos + n > self.size:
@@ -139,24 +162,26 @@ def _soubory(theme: str, typ: str, rel: str) -> list[str]:
     return klice
 
 
-def _stat_soubor(klic: str) -> list[list[float]]:
+def _stat_soubor(klic: str) -> tuple[list[list[float]], int]:
     import pyarrow.parquet as pq
 
-    pf = pq.ParquetFile(_RangeFile(BUCKET + klic))
-    md = pf.metadata
-    out = []
-    for g in range(md.num_row_groups):
-        rg = md.row_group(g)
-        v = {}
-        for c in range(rg.num_columns):
-            col = rg.column(c)
-            if col.path_in_schema in ("bbox.xmin", "bbox.xmax", "bbox.ymin", "bbox.ymax") and col.statistics:
-                v[col.path_in_schema] = (col.statistics.min, col.statistics.max)
-        if len(v) < 4:
-            out.append([-180, 180, -90, 90, rg.num_rows])
-        else:
-            out.append([v["bbox.xmin"][0], v["bbox.xmax"][1], v["bbox.ymin"][0], v["bbox.ymax"][1], rg.num_rows])
-    return out
+    with _RangeFile(BUCKET + klic) as rf:
+        size = rf.size
+        pf = pq.ParquetFile(rf)
+        md = pf.metadata
+        out = []
+        for g in range(md.num_row_groups):
+            rg = md.row_group(g)
+            v = {}
+            for c in range(rg.num_columns):
+                col = rg.column(c)
+                if col.path_in_schema in ("bbox.xmin", "bbox.xmax", "bbox.ymin", "bbox.ymax") and col.statistics:
+                    v[col.path_in_schema] = (col.statistics.min, col.statistics.max)
+            if len(v) < 4:
+                out.append([-180, 180, -90, 90, rg.num_rows])
+            else:
+                out.append([v["bbox.xmin"][0], v["bbox.xmax"][1], v["bbox.ymin"][0], v["bbox.ymax"][1], rg.num_rows])
+    return out, size
 
 
 _zamek = threading.Lock()
@@ -174,20 +199,22 @@ class jen_z_cache:
         _rezim.jen_cache = self._puvodni
 
 
-def _index(theme: str, typ: str, rel: str, progress: Progress | None) -> dict[str, list[list[float]]]:
-    """Statistiky řádkových skupin všech souborů vrstvy (cache; nepodařené soubory se příště doplní)."""
+def _index(theme: str, typ: str, rel: str, progress: Progress | None) -> tuple[dict[str, list[list[float]]], dict[str, int]]:
+    """Statistiky řádkových skupin a velikosti všech souborů vrstvy (cache; nepodařené soubory se příště doplní)."""
     f = cache_dir("overture") / f"index_{rel}_{theme}_{typ}.json"
     with _zamek:
         idx: dict = {}
+        sizes: dict[str, int] = {}
         chybi_klice: list[str] | None = None
         if f.exists():
             try:
                 idx = json.loads(f.read_text(encoding="utf-8"))
                 chybi_klice = idx.pop("_chybi", [])
+                sizes = idx.pop("_sizes", {}) or {}
                 if not chybi_klice:
-                    return idx
+                    return idx, sizes
             except Exception:
-                idx, chybi_klice = {}, None
+                idx, sizes, chybi_klice = {}, {}, None
         if progress:
             progress(f"Overture Maps: vytvářím index {theme}/{typ} (jednorázově) …")
         klice = chybi_klice if chybi_klice is not None else _soubory(theme, typ, rel)
@@ -201,18 +228,18 @@ def _index(theme: str, typ: str, rel: str, progress: Progress | None) -> dict[st
                 log.warning("Overture: %s: %s", k[-40:], str(e)[:120])
                 return None
 
-        with ThreadPoolExecutor(6) as ex:
+        with ThreadPoolExecutor(8) as ex:
             stat = list(ex.map(bezpecne, klice))
         for k, st in zip(klice, stat):
             if st is not None:
-                idx[k] = st
+                idx[k], sizes[k] = st
         chybi = [k for k, st in zip(klice, stat) if st is None]
         if not idx:
             raise ZdrojError("Overture Maps: nepodařilo se načíst žádný soubor")
-        f.write_text(json.dumps({**idx, "_chybi": chybi}), encoding="utf-8")
+        _zapis_text_atomicky(f, json.dumps({**idx, "_chybi": chybi, "_sizes": sizes}))
         if chybi and progress:
             progress(f"Overture Maps: {len(chybi)} souborů se nepodařilo načíst, doplní se při dalším spuštění.")
-        return idx
+        return idx, sizes
 
 
 def cti(theme: str, typ: str, bbox, sloupce: list[str], progress: Progress | None = None):
@@ -234,11 +261,14 @@ def cti(theme: str, typ: str, bbox, sloupce: list[str], progress: Progress | Non
         try:
             return pq.read_table(cf)
         except Exception:
-            pass
+            try:
+                cf.unlink(missing_ok=True)
+            except OSError:
+                pass
     if getattr(_rezim, "jen_cache", False):
         raise ZdrojError("Overture Maps: oblast není v cache")
     rel = vydani()
-    idx = _index(theme, typ, rel, progress)
+    idx, sizes = _index(theme, typ, rel, progress)
     ukoly = [(k, g) for k, rgs in idx.items() for g, st in enumerate(rgs)
              if st[1] >= w and st[0] <= e and st[3] >= s and st[2] <= n]
     if progress:
@@ -250,8 +280,9 @@ def cti(theme: str, typ: str, bbox, sloupce: list[str], progress: Progress | Non
 
     def cti_soubor(item):
         k, gs = item
-        pf = pq.ParquetFile(_RangeFile(BUCKET + k))
-        return pf.read_row_groups(gs, columns=cols)
+        with _RangeFile(BUCKET + k, size=sizes.get(k)) as rf:
+            pf = pq.ParquetFile(rf)
+            return pf.read_row_groups(gs, columns=cols)
 
     tabs = []
     with ThreadPoolExecutor(6) as ex:
@@ -262,10 +293,12 @@ def cti(theme: str, typ: str, bbox, sloupce: list[str], progress: Progress | Non
                                 pc.less_equal(pc.struct_field(t["bbox"], "ymin"), n)))
             tabs.append(t.filter(m))
     tab = pa.concat_tables(tabs) if tabs else pa.table({c: [] for c in cols})
+    tmp = cf.with_name(f"{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        pq.write_table(tab, cf)
+        pq.write_table(tab, tmp)
+        os.replace(tmp, cf)
     except Exception:
-        pass
+        tmp.unlink(missing_ok=True)
     return tab
 
 

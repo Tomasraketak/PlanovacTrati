@@ -3,7 +3,8 @@
 Hodnota buňky = relativní „cena“ jednoho metru trati vedené touto buňkou
 (1.0 = trať v úrovni terénu v otevřené krajině). Přičítají se penalizace za
 zástavbu, budovy, členitý terén, vodu a chráněná území. V okruhu kolem stanic
-se zástavba nepenalizuje (trať do města vést má).
+se zástavba nepenalizuje (trať do města vést má); v okruhu podzemních stanic
+trať přichází v tunelu, takže se nepenalizují ani povrchové budovy.
 """
 from __future__ import annotations
 
@@ -63,18 +64,70 @@ def tunel_ekvivalent(ceny, koef) -> float:
     return (ceny.tunel_mil_km + 0.15 * ceny.portal_mil) / zaklad
 
 
+def _penalizace_budov(grid: Grid, osm: OsmData, koef: Koeficienty) -> np.ndarray:
+    res = grid.res
+    f32 = np.float32
+    pen = np.zeros(grid.shape, dtype=f32)
+    if len(osm.budovy):
+        r, c = grid.rowcol(osm.budovy[:, 0], osm.budovy[:, 1])
+        inside = (osm.budovy[:, 0] >= grid.bounds[0]) & (osm.budovy[:, 0] <= grid.bounds[2]) & \
+                 (osm.budovy[:, 1] >= grid.bounds[1]) & (osm.budovy[:, 1] <= grid.bounds[3])
+        cnt = np.zeros(grid.shape, dtype=f32)
+        np.add.at(cnt, (r[inside], c[inside]), 1.0)
+        sigma = max(0.5, 30.0 / res)           # rozmazáno na šířku tělesa trati
+        dens = ndimage.gaussian_filter(cnt, sigma) * f32(2500.0 / (res * res))   # budov na ~1 ha
+        pen = (koef.pen_budovy * np.clip(dens, 0, 10)).astype(f32)
+    return pen
+
+
+def _podzemni_maska(grid: Grid, podzemni_stanice_xy: list[tuple[float, float, float]] | None) -> np.ndarray | None:
+    """Maska buněk v tunelovém přiblížení k podzemním stanicím/zastávkám."""
+    if not podzemni_stanice_xy:
+        return None
+    res = grid.res
+    xs = (grid.x0 + (np.arange(grid.ncols) + 0.5) * res).astype(np.float32)
+    ys = (grid.y0 - (np.arange(grid.nrows) + 0.5) * res).astype(np.float32)
+    mask = np.zeros(grid.shape, dtype=bool)
+    for sx, sy, R in podzemni_stanice_xy:
+        if R <= 0:
+            continue
+        c0 = max(0, int(np.floor((sx - R - grid.x0) / res)))
+        c1 = min(grid.ncols, int(np.ceil((sx + R - grid.x0) / res)) + 1)
+        r0 = max(0, int(np.floor((grid.y0 - (sy + R)) / res)))
+        r1 = min(grid.nrows, int(np.ceil((grid.y0 - (sy - R)) / res)) + 1)
+        if r0 < r1 and c0 < c1:
+            dx = xs[c0:c1][None, :] - np.float32(sx)
+            dy = ys[r0:r1][:, None] - np.float32(sy)
+            mask[r0:r1, c0:c1] |= (dx * dx + dy * dy) <= np.float32(R * R)
+    return mask if mask.any() else None
+
+
 def _vrstvy(grid, dem, osm, stations_xy, navrh, koef, polomery_stanic, vlakna: int):
     """Výpočetně náročné vrstvy nákladové mapy (společné pro obě varianty); nezávislé části ve vláknech."""
     res = grid.res
     f32 = np.float32
 
     def stanice():
-        X, Y = grid.cell_centers()
+        # místo dvou celoobrazovkových float64 meshgridů (až 280 MB) počítáme jen ve výřezech kolem stanic
         vyj = np.zeros(grid.shape, dtype=f32)
+        if not stations_xy:
+            return vyj
+        xs = (grid.x0 + (np.arange(grid.ncols) + 0.5) * res).astype(f32)
+        ys = (grid.y0 - (np.arange(grid.nrows) + 0.5) * res).astype(f32)
         for k, (sx, sy) in enumerate(stations_xy):
-            R = polomery_stanic[k] if polomery_stanic else navrh.polomer_stanice_m
-            d = np.hypot(X - sx, Y - sy)
-            np.maximum(vyj, np.clip((1.5 * R - d) / (0.5 * R), 0, 1).astype(f32), out=vyj)
+            R = float(polomery_stanic[k] if polomery_stanic else navrh.polomer_stanice_m)
+            if R <= 0:
+                continue
+            r_ext = 1.5 * R
+            c0 = max(0, int(np.floor((sx - r_ext - grid.x0) / res)))
+            c1 = min(grid.ncols, int(np.ceil((sx + r_ext - grid.x0) / res)) + 1)
+            r0 = max(0, int(np.floor((grid.y0 - (sy + r_ext)) / res)))
+            r1 = min(grid.nrows, int(np.ceil((grid.y0 - (sy - r_ext)) / res)) + 1)
+            if r0 >= r1 or c0 >= c1:
+                continue
+            d = np.hypot(xs[c0:c1][None, :] - f32(sx), ys[r0:r1][:, None] - f32(sy))
+            sub = np.clip((f32(1.5 * R) - d) / f32(0.5 * R), f32(0), f32(1))
+            np.maximum(vyj[r0:r1, c0:c1], sub, out=vyj[r0:r1, c0:c1])
         return vyj
 
     def zastavba():
@@ -87,17 +140,7 @@ def _vrstvy(grid, dem, osm, stations_xy, navrh, koef, polomery_stanic, vlakna: i
         return zast, pen
 
     def budovy():
-        pen = np.zeros(grid.shape, dtype=f32)
-        if len(osm.budovy):
-            r, c = grid.rowcol(osm.budovy[:, 0], osm.budovy[:, 1])
-            inside = (osm.budovy[:, 0] >= grid.bounds[0]) & (osm.budovy[:, 0] <= grid.bounds[2]) & \
-                     (osm.budovy[:, 1] >= grid.bounds[1]) & (osm.budovy[:, 1] <= grid.bounds[3])
-            cnt = np.zeros(grid.shape, dtype=f32)
-            np.add.at(cnt, (r[inside], c[inside]), 1.0)
-            sigma = max(0.5, 30.0 / res)           # rozmazáno na šířku tělesa trati
-            dens = ndimage.gaussian_filter(cnt, sigma) * f32(2500.0 / (res * res))   # budov na ~1 ha
-            pen = (koef.pen_budovy * np.clip(dens, 0, 10)).astype(f32)
-        return pen
+        return _penalizace_budov(grid, osm, koef)
 
     def teren():
         sl = terrain_slope(dem, res)
@@ -147,34 +190,56 @@ def build_cost_surfaces(
     polomery_stanic: list[float] | None = None,
     s_tunelem: bool = False,
     vlakna: int = 1,
+    podzemni_stanice_xy: list[tuple[float, float, float]] | None = None,
+    vrstvy_cache: dict | None = None,
 ) -> tuple[CostSurface, CostSurface | None]:
-    """Nákladová mapa základní varianty (město se objíždí) a – je-li ``s_tunelem`` – varianty „tunel pod městem“.
-    Náročné vrstvy se počítají jen jednou."""
+    """Nákladová mapa základní varianty (město se objíždí) a – je-li ``s_tunelem`` a existuje dost velké město –
+    varianty „tunel pod městem“. Náročné vrstvy se počítají jen jednou; předáním slovníku ``vrstvy_cache``
+    se dají při druhém průchodu (po stažení budov v koridoru) znovu využít bez přepočtu terénu a zástavby."""
     koef = koef or Koeficienty()
     ceny = ceny or Ceny()
     f32 = np.float32
-    L = _vrstvy(grid, dem, osm, stations_xy, navrh, koef, polomery_stanic, vlakna)
+    if vrstvy_cache is not None and "L" in vrstvy_cache:
+        L = vrstvy_cache["L"]
+        L["pen_bud"] = _penalizace_budov(grid, osm, koef)
+        soubeh_f = vrstvy_cache["soubeh_f"]
+        rail = vrstvy_cache["rail"]
+        tm_mesta = vrstvy_cache["tm_mesta"]
+        podz_maska = vrstvy_cache["podz_maska"]
+    else:
+        L = _vrstvy(grid, dem, osm, stations_xy, navrh, koef, polomery_stanic, vlakna)
+        rail = soubeh_f = None
+        if soubeh is not None and soubeh.povolit and soubeh.pritahovat:
+            from .soubeh import faktor_rastr
+
+            soubeh_f, rail = faktor_rastr(grid, osm, soubeh, navrh.min_polomer())
+            soubeh_f = soubeh_f.astype(f32)
+        tm_mesta = None
+        if s_tunelem and L["zast"].any():
+            m = siroka_mesta(L["zast"], grid.res, koef.tunel_min_sirka_mesta_m)
+            if m.any():
+                tm_mesta = m
+        podz_maska = _podzemni_maska(grid, podzemni_stanice_xy)
+        if vrstvy_cache is not None:
+            vrstvy_cache.update(L=L, soubeh_f=soubeh_f, rail=rail, tm_mesta=tm_mesta, podz_maska=podz_maska)
+
     zast = L["zast"]
     pen_factor0 = 1.0 - L["vyjimka"]
-    rail = soubeh_f = None
-    if soubeh is not None and soubeh.povolit and soubeh.pritahovat:
-        from .soubeh import faktor_rastr
-
-        soubeh_f, rail = faktor_rastr(grid, osm, soubeh, navrh.min_polomer())
-        soubeh_f = soubeh_f.astype(f32)
+    ekv = f32(tunel_ekvivalent(ceny, koef))
 
     def slozit(tunel_mesto: bool) -> CostSurface:
         pen_obce, pen_bud, pen_factor = L["pen_obce"], L["pen_bud"], pen_factor0
-        if tunel_mesto and zast.any():
-            tm = siroka_mesta(zast, grid.res, koef.tunel_min_sirka_mesta_m)
-            ekv = f32(tunel_ekvivalent(ceny, koef))
-            pen_obce = np.where(tm, np.minimum(pen_obce, ekv), pen_obce)
-            pen_bud = np.where(tm, f32(0), pen_bud)
-            pen_factor = np.where(tm, f32(1), pen_factor)
         # okruh stanic zmírňuje jen penalizaci zástavby (trať smí do města), ne bourání domů
         bud_factor = 1.0 - L["vyjimka"] * (1.0 - koef.pen_budovy_u_stanic)
-        if tunel_mesto and zast.any():
-            bud_factor = np.where(tm, f32(1), bud_factor)
+        if podz_maska is not None:
+            # v tunelovém přiblížení k podzemní stanici trať nebourá povrchové domy
+            pen_obce = np.where(podz_maska, np.minimum(pen_obce, ekv), pen_obce)
+            pen_bud = np.where(podz_maska, f32(0), pen_bud)
+        if tunel_mesto and tm_mesta is not None:
+            pen_obce = np.where(tm_mesta, np.minimum(pen_obce, ekv), pen_obce)
+            pen_bud = np.where(tm_mesta, f32(0), pen_bud)
+            pen_factor = np.where(tm_mesta, f32(1), pen_factor)
+            bud_factor = np.where(tm_mesta, f32(1), bud_factor)
         cost = (vahy.delka * 1.0 + vahy.obce * pen_obce * pen_factor + vahy.budovy * pen_bud * bud_factor
                 + vahy.teren * L["pen_teren"] + vahy.voda * L["pen_voda"]
                 + vahy.chranena_uzemi * L["pen_chran"]).astype(f32)
@@ -189,13 +254,14 @@ def build_cost_surfaces(
                            stanice_vyjimka=L["vyjimka"], soubeh=sf)
 
     a = slozit(False)
-    b = slozit(True) if s_tunelem else None
+    b = slozit(True) if (s_tunelem and tm_mesta is not None) else None
     return a, b
 
 
 def build_cost_surface(grid, dem, osm, stations_xy, navrh, vahy, soubeh=None, koef=None, ceny=None,
-                       polomery_stanic=None, tunel_mesto: bool = False, vlakna: int = 1) -> CostSurface:
+                       polomery_stanic=None, tunel_mesto: bool = False, vlakna: int = 1,
+                       podzemni_stanice_xy=None) -> CostSurface:
     """Jedna varianta nákladové mapy (``tunel_mesto`` – varianta s tunelem pod městem)."""
     a, b = build_cost_surfaces(grid, dem, osm, stations_xy, navrh, vahy, soubeh, koef, ceny, polomery_stanic,
-                               s_tunelem=tunel_mesto, vlakna=vlakna)
-    return b if tunel_mesto else a
+                               s_tunelem=tunel_mesto, vlakna=vlakna, podzemni_stanice_xy=podzemni_stanice_xy)
+    return (b if b is not None else a) if tunel_mesto else a

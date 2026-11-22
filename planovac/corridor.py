@@ -51,7 +51,17 @@ def string_pull(xy: np.ndarray, cost: np.ndarray, grid: Grid, tol: float = 0.003
     n = len(xy)
     if n <= 2:
         return xy
-    seg = np.array([_line_cost(cost, grid, xy[k], xy[k + 1]) for k in range(n - 1)])
+    # vektorizovaná cena sousedních kroků (všechny jsou 1 buňku daleko -> vzorky 0, 0.5, 1)
+    p = xy[:-1]
+    q = xy[1:]
+    L_seg = np.hypot(q[:, 0] - p[:, 0], q[:, 1] - p[:, 1])
+    mid = 0.5 * (p + q)
+    pts = np.stack([p, mid, q], axis=1)
+    r, c = grid.frac_rowcol(pts[..., 0], pts[..., 1])
+    ri = np.clip(np.rint(r).astype(int), 0, grid.nrows - 1)
+    ci = np.clip(np.rint(c).astype(int), 0, grid.ncols - 1)
+    vals = cost[ri, ci]
+    seg = np.where(np.all(np.isfinite(vals), axis=1), np.mean(vals, axis=1) * L_seg, np.inf)
     cum = np.concatenate([[0.0], np.cumsum(seg)])
 
     def ok(i, j):
@@ -82,11 +92,11 @@ def string_pull(xy: np.ndarray, cost: np.ndarray, grid: Grid, tol: float = 0.003
         if bad is not None:
             lo, hi = good, bad
             while hi - lo > 1:
-                mid = (lo + hi) // 2
-                if ok(i, mid):
-                    lo = mid
+                mid_i = (lo + hi) // 2
+                if ok(i, mid_i):
+                    lo = mid_i
                 else:
-                    hi = mid
+                    hi = mid_i
             good = lo
         out.append(good)
         i = good
@@ -119,7 +129,7 @@ def _subgrid(grid: Grid, a, b, max_ratio: float, margin: float):
 class _Ulohy:
     """Vše, co je potřeba k řešení jednoho úseku (picklovatelné pro výpočet v procesech)."""
 
-    c: np.ndarray            # nákladový výřez (float32, mimo elipsu inf)
+    c: object                # nákladový výřez (ndarray float32 nebo sdílený popisovač _ShmSpec)
     sub: Grid
     a: tuple[float, float]
     b: tuple[float, float]
@@ -128,23 +138,39 @@ class _Ulohy:
     prichytit: object = None
 
 
+def _otevri_c(c_obj):
+    """Vrátí (ndarray, cleanup_fn); podporuje běžné ndarray i sdílenou paměť."""
+    if isinstance(c_obj, np.ndarray):
+        return c_obj, lambda: None
+    from multiprocessing.shared_memory import SharedMemory
+
+    name, shape, dtype = c_obj
+    shm = SharedMemory(name=name, create=False)
+    arr = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
+    return arr, shm.close
+
+
 def reseni_lambda(u: _Ulohy, lam: float):
     """Nejlevnější cesta pro cenu ``c + lam`` (lam = tlak na kratší trasu). Funkce na úrovni modulu,
     aby šla spustit v jiném procesu."""
-    cl = (u.c + np.float32(lam)).astype(np.float64)
-    mcp = MCP_Geometric(cl, fully_connected=True)
-    mcp.find_costs([u.rc_a], [u.rc_b])
-    path = np.array(mcp.traceback(u.rc_b))
-    x, y = u.sub.xy(path[:, 0], path[:, 1])
-    xy = np.column_stack([x, y])
-    xy[0] = u.a
-    xy[-1] = u.b
-    xy = string_pull(xy, cl, u.sub)
-    if u.prichytit is not None:
-        xy = u.prichytit(xy)
-    L = polyline_length(xy)
-    cena = sum(_line_cost(u.c, u.sub, xy[k], xy[k + 1]) for k in range(len(xy) - 1))
-    return xy, L, cena
+    c_arr, zavri = _otevri_c(u.c)
+    try:
+        cl = (c_arr + np.float32(lam)).astype(np.float64)
+        mcp = MCP_Geometric(cl, fully_connected=True)
+        mcp.find_costs([u.rc_a], [u.rc_b])
+        path = np.array(mcp.traceback(u.rc_b))
+        x, y = u.sub.xy(path[:, 0], path[:, 1])
+        xy = np.column_stack([x, y])
+        xy[0] = u.a
+        xy[-1] = u.b
+        xy = string_pull(xy, cl, u.sub)
+        if u.prichytit is not None:
+            xy = u.prichytit(xy)
+        L = polyline_length(xy)
+        cena = sum(_line_cost(c_arr, u.sub, xy[k], xy[k + 1]) for k in range(len(xy) - 1))
+        return xy, L, cena
+    finally:
+        zavri()
 
 
 def _serial_map(fn, ulohy, lams):
@@ -193,12 +219,25 @@ def find_segment(
 
     if progress:
         progress(f"Trasa o {100 * (L / d - 1):.0f} % delší než vzdušná čára – zkracuji …")
-    res1 = map_fn(reseni_lambda, u, list(VLNA1))
-    ok = [i for i, r in enumerate(res1) if r[1] <= limit]
-    if not ok:
+    # 1. vlna po dávkách podle počtu pracovníků: jakmile najdeme první vyhovující λ, větší λ netřeba počítat
+    # (výsledek je matematicky identický s výpočtem celé VLNA1, ale šetří většinu zbytečných Dijkstrů)
+    davka = 1 if map_fn is _serial_map else max(1, int(getattr(map_fn, "workers", len(VLNA1))))
+    res1 = []
+    ok_idx = None
+    for off in range(0, len(VLNA1), davka):
+        cast = list(VLNA1[off:off + davka])
+        vysl = map_fn(reseni_lambda, u, cast)
+        res1.extend(vysl)
+        for j, r in enumerate(vysl):
+            if r[1] <= limit:
+                ok_idx = off + j
+                break
+        if ok_idx is not None:
+            break
+    if ok_idx is None:
         xy_h, L_h, c_h = res1[-1]
         return SegmentPath(xy_h, L_h, d, VLNA1[-1], c_h, False)
-    i = ok[0]
+    i = ok_idx
     best = (*res1[i], VLNA1[i])
     lo = VLNA1[i - 1] if i > 0 else 0.0
     hi = VLNA1[i]
@@ -209,3 +248,4 @@ def find_segment(
             if r[1] <= limit and lam < best[3]:
                 best = (*r, lam)
     return SegmentPath(best[0], best[1], d, best[3], best[2], True)
+

@@ -76,37 +76,92 @@ class OsmData:
 
 # --------------------------------------------------------------------------- HTTP
 
+from concurrent.futures import ThreadPoolExecutor
+import os
+import threading
+
 _NEDOSTUPNY_DO = 0.0          # po úplném selhání všech serverů se Overpass na chvíli přeskakuje (jistič)
 JISTIC_S = 600.0
+_EP_COOLDOWN_S = 90.0         # selhavší zrcadlo se na chvíli přesune na konec pořadí
+_EP_LOCK = threading.Lock()
+_EP_COOLDOWN: dict[str, float] = {}
+_EP_POSLEDNI_OK: str | None = None
+_TLS = threading.local()
+
+
+def _http_session() -> requests.Session:
+    s = getattr(_TLS, "session", None)
+    if s is None:
+        s = requests.Session()
+        s.headers["User-Agent"] = USER_AGENT
+        _TLS.session = s
+    return s
+
+
+def _zapis_atomicky(cfile, txt: str) -> None:
+    tmp = cfile.with_name(f"{cfile.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(txt, encoding="utf-8")
+        os.replace(tmp, cfile)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def _serad_endpointy() -> list[str]:
+    """Zdravé servery první (poslední úspěšný úplně vpředu), servery v cooldownu na konec."""
+    now = time.time()
+    with _EP_LOCK:
+        zdrave, chladici = [], []
+        for ep in OVERPASS_ENDPOINTS:
+            if _EP_COOLDOWN.get(ep, 0.0) > now:
+                chladici.append(ep)
+            else:
+                zdrave.append(ep)
+        if _EP_POSLEDNI_OK in zdrave:
+            zdrave.remove(_EP_POSLEDNI_OK)
+            zdrave.insert(0, _EP_POSLEDNI_OK)
+        return zdrave + chladici
 
 
 def overpass(query: str, fmt: str = "json", progress: Progress | None = None, label: str = "",
              jen_cache: bool = False):
     """Provede dotaz (s cache). ``fmt`` = 'json' nebo 'csv'. ``jen_cache`` = bez sítě (chybí-li, OverpassError)."""
-    global _NEDOSTUPNY_DO
+    global _NEDOSTUPNY_DO, _EP_POSLEDNI_OK
     key = hashlib.sha1(query.encode("utf-8")).hexdigest()[:20]
     cfile = cache_dir("osm") / f"{key}.{fmt}"
     if cfile.exists():
-        txt = cfile.read_text(encoding="utf-8")
-        return json.loads(txt) if fmt == "json" else txt
+        try:
+            txt = cfile.read_text(encoding="utf-8")
+            return json.loads(txt) if fmt == "json" else txt
+        except Exception:
+            # poškozený soubor cache (např. přerušený zápis) → odstranit a stáhnout znovu
+            try:
+                cfile.unlink(missing_ok=True)
+            except OSError:
+                pass
     if jen_cache:
         raise OverpassError("není v cache")
 
     if ZDROJE_REZIM == "auto" and time.time() < _NEDOSTUPNY_DO:
         raise OverpassError(f"Overpass API nedostupné ({label}): přeskočeno po předchozím selhání")
     last_err = ""
+    sess = _http_session()
     for rnd in range(2):
-        for ep in OVERPASS_ENDPOINTS:
+        for ep in _serad_endpointy():
             if progress:
                 host = ep.split("/")[2]
                 progress(f"OSM: stahuji {label} ({host}{', pokus ' + str(rnd + 1) if rnd else ''}) …")
             try:
-                r = requests.post(ep, data={"data": query}, timeout=(15, 150), headers={"User-Agent": USER_AGENT})
+                r = sess.post(ep, data={"data": query}, timeout=(12, 120))
             except requests.RequestException as e:
                 last_err = str(e)
+                with _EP_LOCK:
+                    _EP_COOLDOWN[ep] = time.time() + _EP_COOLDOWN_S
                 continue
             if r.status_code != 200:
                 last_err = f"HTTP {r.status_code}"
+                with _EP_LOCK:
+                    _EP_COOLDOWN[ep] = time.time() + (_EP_COOLDOWN_S if r.status_code in (429, 502, 503, 504) else 30.0)
                 continue
             txt = r.text
             if fmt == "json":
@@ -118,15 +173,23 @@ def overpass(query: str, fmt: str = "json", progress: Progress | None = None, la
                 remark = str(data.get("remark", ""))
                 if "error" in remark.lower() or "timed out" in remark.lower():
                     last_err = remark[:200]
+                    with _EP_LOCK:
+                        _EP_COOLDOWN[ep] = time.time() + 45.0
                     continue
-                cfile.write_text(txt, encoding="utf-8")
+                with _EP_LOCK:
+                    _EP_POSLEDNI_OK = ep
+                    _EP_COOLDOWN.pop(ep, None)
+                _zapis_atomicky(cfile, txt)
                 return data
             if txt.lstrip().startswith("<"):
                 last_err = "chybová odpověď serveru"
                 continue
-            cfile.write_text(txt, encoding="utf-8")
+            with _EP_LOCK:
+                _EP_POSLEDNI_OK = ep
+                _EP_COOLDOWN.pop(ep, None)
+            _zapis_atomicky(cfile, txt)
             return txt
-        time.sleep(5 + 10 * rnd)
+        time.sleep(3 + 6 * rnd)
     if ZDROJE_REZIM == "auto":
         _NEDOSTUPNY_DO = time.time() + JISTIC_S
     raise OverpassError(f"Overpass API nedostupné ({label}): {last_err}")
@@ -386,8 +449,8 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
     def vrstva(label, dotaz, zpracuj, zalozni=None):
         """Vrstva po dlaždicích. Pro každou dlaždici: cache Overpassu → cache Overture → Overpass → Overture.
 
-        Co už jednou bylo staženo (z kteréhokoli zdroje), se nikdy nestahuje znovu; při výpadku serveru se
-        doplní jen chybějící dlaždice.
+        Co už jednou bylo staženo (z kteréhokoli zdroje), se nikdy nestahuje znovu; chybějící dlaždice se
+        stahují souběžně (až 3 vlákna).
         """
         videno: set = set()
         prvky: list = []
@@ -397,10 +460,7 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
         lze_ov = zalozni is not None and zalozni_povolen()
         ov_videno: set = set()
 
-        def ov(tb):
-            """Záložní zdroj pro jednu dlaždici; prvky přesahující do sousední dlaždice se nezdvojí."""
-            tmp = OsmData()
-            zalozni(tmp, tb, progress)
+        def pripoj_ov(tmp: OsmData):
             for atr in ("zastavba", "obce", "voda_plochy", "reky", "silnice", "zeleznice"):
                 for it in getattr(tmp, atr):
                     g = it[-1] if isinstance(it, tuple) else it
@@ -408,46 +468,76 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
                     if k not in ov_videno:
                         ov_videno.add(k)
                         getattr(osm, atr).append(it)
-        for i, tb in enumerate(tiles):
-            q = dotaz(_bbox_str(tb))
-            lab = f"{label} {i + 1}/{len(tiles)}" if len(tiles) > 1 else label
-            data = None
-            if overpass_povolen():
-                try:
-                    data = overpass(q, jen_cache=True)
-                except OverpassError:
-                    pass
-            if data is None and lze_ov:
-                try:
-                    with zdroje.jen_z_cache():
-                        ov(tb)
-                    pouzito.add("Overture Maps")
-                    continue
-                except Exception:              # noqa: BLE001 – není v cache
-                    pass
-            if data is None and overpass_povolen():
-                try:
-                    data = overpass(q, progress=progress, label=lab)
-                except OverpassError as e:
-                    chyby.append(str(e))
-            if data is None and lze_ov:
-                try:
-                    ov(tb)
-                    pouzito.add("Overture Maps")
-                    continue
-                except Exception as e2:        # noqa: BLE001 – chybu zdroje vždy převést na varování
-                    chyby.append(str(e2))
-                    log.warning("Overture %s: %s", label, e2)
-            if data is None:
-                chybi += 1
-                continue
-            pouzito.add("OSM (Overpass)")
+
+        def pripoj_osm(data: dict):
             for el in data.get("elements", []):
                 k = (el.get("type"), el.get("id"))
                 if k in videno or not _v_obdelniku(el, bbox):
                     continue
                 videno.add(k)
                 prvky.append(el)
+
+        # 1) nejdřív vše z lokální cache (bez sítě, respektuje thread-local jen_z_cache)
+        ke_stazeni = []
+        for i, tb in enumerate(tiles):
+            q = dotaz(_bbox_str(tb))
+            lab = f"{label} {i + 1}/{len(tiles)}" if len(tiles) > 1 else label
+            if overpass_povolen():
+                try:
+                    data = overpass(q, jen_cache=True)
+                    pouzito.add("OSM (Overpass)")
+                    pripoj_osm(data)
+                    continue
+                except OverpassError:
+                    pass
+            if lze_ov:
+                try:
+                    tmp = OsmData()
+                    with zdroje.jen_z_cache():
+                        zalozni(tmp, tb, progress)
+                    pripoj_ov(tmp)
+                    pouzito.add("Overture Maps")
+                    continue
+                except Exception:              # noqa: BLE001 – není v cache
+                    pass
+            ke_stazeni.append((tb, q, lab))
+
+        # 2) chybějící dlaždice ze sítě (souběžně až 3 vlákna; při 1 dlaždici bez režie vláken)
+        def stahni_jednu(item):
+            tb, q, lab = item
+            errs: list[str] = []
+            if overpass_povolen():
+                try:
+                    return ("osm", overpass(q, progress=progress, label=lab), errs)
+                except OverpassError as e:
+                    errs.append(str(e))
+            if lze_ov:
+                try:
+                    tmp = OsmData()
+                    zalozni(tmp, tb, progress)
+                    return ("ov", tmp, errs)
+                except Exception as e2:        # noqa: BLE001 – chybu zdroje vždy převést na varování
+                    errs.append(str(e2))
+                    log.warning("Overture %s: %s", label, e2)
+            return ("err", None, errs)
+
+        if len(ke_stazeni) > 1:
+            with ThreadPoolExecutor(max_workers=min(3, len(ke_stazeni))) as ex:
+                vysl = list(ex.map(stahni_jednu, ke_stazeni))
+        else:
+            vysl = [stahni_jednu(it) for it in ke_stazeni]
+
+        for druh, payload, errs in vysl:
+            chyby.extend(errs)
+            if druh == "osm":
+                pouzito.add("OSM (Overpass)")
+                pripoj_osm(payload)
+            elif druh == "ov":
+                pouzito.add("Overture Maps")
+                pripoj_ov(payload)
+            else:
+                chybi += 1
+
         zpracuj({"elements": prvky})
         osm.zdroje[label] = " + ".join(sorted(pouzito)) or "nedostupné"
         if chybi:
@@ -462,10 +552,15 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
         osm.zastavba += [p for _, p in _polygons(data)]
 
     def obce(data):
-        for el in data.get("elements", []):
-            name = el.get("tags", {}).get("name", "")
-            x, y = to_xy(el["lon"], el["lat"])
-            osm.obce.append((name, el["tags"].get("place", ""), Point(x, y)))
+        els = data.get("elements", [])
+        if not els:
+            return
+        lons = np.array([el["lon"] for el in els], dtype=float)
+        lats = np.array([el["lat"] for el in els], dtype=float)
+        xs, ys = to_xy(lons, lats)
+        for el, x, y in zip(els, xs, ys):
+            tags = el.get("tags", {})
+            osm.obce.append((tags.get("name", ""), tags.get("place", ""), Point(float(x), float(y))))
 
     def voda(data):
         for el in data.get("elements", []):
@@ -543,11 +638,11 @@ def _budovy_dlazdice(q: str, tb, progress, label: str) -> np.ndarray:
 
 
 def fetch_buildings_bbox(bbox, progress: Progress | None = None, tile_deg: float = 0.3) -> np.ndarray:
-    """Středy budov v obdélníku, stahováno po dlaždicích (kvůli limitům Overpass)."""
+    """Středy budov v obdélníku, stahováno po dlaždicích (souběžně až 3 vlákna)."""
     west, south, east, north = bbox
     lons = np.arange(np.floor(west / tile_deg) * tile_deg, east, tile_deg)
     lats = np.arange(np.floor(south / tile_deg) * tile_deg, north, tile_deg)
-    parts = []
+    ukoly = []
     n = len(lons) * len(lats)
     i = 0
     for la in lats:
@@ -555,7 +650,12 @@ def fetch_buildings_bbox(bbox, progress: Progress | None = None, tile_deg: float
             i += 1
             tb = (round(lo, 4), round(la, 4), round(lo + tile_deg, 4), round(la + tile_deg, 4))
             q = f'[out:csv(::lat,::lon;false)][timeout:180];way["building"]{_bbox_str(tb)};out center qt;'
-            parts.append(_budovy_dlazdice(q, tb, progress, f"budovy {i}/{n}"))
+            ukoly.append((q, tb, f"budovy {i}/{n}"))
+    if len(ukoly) > 1:
+        with ThreadPoolExecutor(max_workers=min(3, len(ukoly))) as ex:
+            parts = list(ex.map(lambda it: _budovy_dlazdice(it[0], it[1], progress, it[2]), ukoly))
+    else:
+        parts = [_budovy_dlazdice(q, tb, progress, lab) for q, tb, lab in ukoly]
     pts = np.vstack(parts) if parts else np.zeros((0, 2))
     return pts
 
@@ -570,9 +670,9 @@ def _bud_dotaz(tb) -> str:
 def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: Progress | None = None) -> np.ndarray:
     """Středy budov uvnitř polygonu koridoru (lon, lat).
 
-    Budovy se stahují po pevných dlaždicích ``BUDOVY_DEG``; stažené dlaždice a budovy se ukládají do
-    ``data/cache/osm/budovy_store.npz``. Při posunu trasy se stahují jen dlaždice, které ještě nikdy staženy
-    nebyly – ne úzké pruhy podél nového koridoru.
+    Budovy se stahují po pevných dlaždicích ``BUDOVY_DEG`` (souběžně po dávkách); stažené dlaždice a budovy
+    se atomicky ukládají do ``data/cache/osm/budovy_store.npz``. Při posunu trasy se stahují jen dlaždice,
+    které ještě nikdy staženy nebyly – ne úzké pruhy podél nového koridoru.
     """
     import shapely
     from shapely.geometry import Polygon, box
@@ -588,12 +688,12 @@ def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: P
     pokryto = None                      # starší formát úložiště: pokryté území (polygon v metrech)
     if store.exists():
         try:
-            d = np.load(store, allow_pickle=False)
-            body = d["body"]
-            if "dlazdice" in d:
-                hotove = set(str(k) for k in d["dlazdice"])
-            if "pokryto" in d:
-                pokryto = shapely.from_wkb(bytes(d["pokryto"]))
+            with np.load(store, allow_pickle=False) as d:
+                body = np.array(d["body"])
+                if "dlazdice" in d:
+                    hotove = set(str(k) for k in d["dlazdice"])
+                if "pokryto" in d:
+                    pokryto = shapely.from_wkb(bytes(d["pokryto"]))
         except Exception:
             body, hotove, pokryto = np.zeros((0, 2)), set(), None
 
@@ -613,34 +713,54 @@ def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: P
         chybi.append(tb)
 
     def uloz(b):
-        np.savez_compressed(store, body=b, dlazdice=np.array(sorted(hotove)),
-                            **({"pokryto": np.frombuffer(shapely.to_wkb(pokryto), dtype=np.uint8)}
-                               if pokryto is not None else {}))
+        # rychlý nekomprimovaný npz + atomický přesun (přerušení procesu nepoškodí cache)
+        tmp = store.with_name(f"budovy_store.{os.getpid()}.{threading.get_ident()}.tmp.npz")
+        try:
+            np.savez(tmp, body=b, dlazdice=np.array(sorted(hotove)),
+                     **({"pokryto": np.frombuffer(shapely.to_wkb(pokryto), dtype=np.uint8)}
+                        if pokryto is not None else {}))
+            os.replace(tmp, store)
+        except OSError:
+            tmp.unlink(missing_ok=True)
 
     selhalo: list[str] = []
     nove_casti: list[np.ndarray] = []
-    for i, tb in enumerate(chybi):
+    n_chybi = len(chybi)
+
+    def stahni_dlazdici(args):
+        idx_i, tb = args
         try:
-            nove = _budovy_dlazdice(_bud_dotaz(tb), tb, progress, f"budovy v koridoru {i + 1}/{len(chybi)}")
-        except OverpassError as e:       # dlaždice se nepodařila → příště se zkusí znovu, pokračovat dál
-            selhalo.append(str(e))
-            continue
-        if len(nove):
-            nove_casti.append(nove)
-        hotove.add(klic(tb))
-        if (i + 1) % 10 == 0 or i == len(chybi) - 1:    # průběžně ukládat (přerušený výpočet o nic nepřijde)
-            if nove_casti:
-                body = np.unique(np.vstack([body] + nove_casti).round(1), axis=0)
-                nove_casti = []
+            pts = _budovy_dlazdice(_bud_dotaz(tb), tb, progress, f"budovy v koridoru {idx_i + 1}/{n_chybi}")
+            return tb, pts, None
+        except OverpassError as e:
+            return tb, None, str(e)
+
+    # stahování po dávkách 12 dlaždic (3 vlákna) s průběžným ukládáním
+    davka = 12
+    for start in range(0, n_chybi, davka):
+        cast = [(start + j, tb) for j, tb in enumerate(chybi[start:start + davka])]
+        if len(cast) > 1:
+            with ThreadPoolExecutor(max_workers=min(3, len(cast))) as ex:
+                vysl = list(ex.map(stahni_dlazdici, cast))
+        else:
+            vysl = [stahni_dlazdici(cast[0])]
+        pridano = False
+        for tb, nove, err in vysl:
+            if err is not None:
+                selhalo.append(err)
+                continue
+            if nove is not None and len(nove):
+                nove_casti.append(nove)
+            hotove.add(klic(tb))
+            pridano = True
+        if nove_casti:
+            body = np.unique(np.vstack([body] + nove_casti).round(1), axis=0)
+            nove_casti = []
+        if pridano:
             uloz(body)
-    if nove_casti:
-        body = np.unique(np.vstack([body] + nove_casti).round(1), axis=0)
-        uloz(body)
-    elif chybi and not selhalo:
-        uloz(body)
     if selhalo and progress:
         progress(f"Část budov se nepodařilo stáhnout ({len(selhalo)}×), výpočet pokračuje s tím, co je k dispozici.")
-    if selhalo and len(chybi) == len(selhalo) and len(body) == 0:
+    if selhalo and n_chybi == len(selhalo) and len(body) == 0:
         raise OverpassError(selhalo[0])
     if len(body) == 0:
         return body
@@ -652,10 +772,9 @@ def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: P
 
 def geocode(text: str, limit: int = 6) -> list[dict]:
     """Vyhledá místo podle názvu (Nominatim). Vrací [{'nazev', 'lat', 'lon'}]."""
-    r = requests.get(
+    r = _http_session().get(
         "https://nominatim.openstreetmap.org/search",
         params={"q": text, "format": "json", "limit": limit, "countrycodes": "cz,sk,at,de,pl", "accept-language": "cs"},
-        headers={"User-Agent": USER_AGENT},
         timeout=20,
     )
     r.raise_for_status()
@@ -673,9 +792,11 @@ def nejblizsi_obec(lat: float, lon: float) -> str:
     if k in cache:
         return cache[k]
     try:
-        r = requests.get("https://nominatim.openstreetmap.org/reverse",
-                         params={"lat": lat, "lon": lon, "format": "json", "zoom": 12, "accept-language": "cs"},
-                         headers={"User-Agent": USER_AGENT}, timeout=8)
+        r = _http_session().get(
+            "https://nominatim.openstreetmap.org/reverse",
+            params={"lat": lat, "lon": lon, "format": "json", "zoom": 12, "accept-language": "cs"},
+            timeout=8,
+        )
         r.raise_for_status()
         a = r.json().get("address", {})
         nazev = (a.get("village") or a.get("town") or a.get("city") or a.get("hamlet")
@@ -683,8 +804,6 @@ def nejblizsi_obec(lat: float, lon: float) -> str:
     except Exception:
         return ""
     cache[k] = nazev
-    try:
-        key.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+    _zapis_atomicky(key, json.dumps(cache, ensure_ascii=False))
     return nazev
+

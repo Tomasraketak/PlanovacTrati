@@ -66,17 +66,15 @@ class Uloha:
     tb: str = ""
     prevzato: bool = False
 
-    def obnov(self) -> None:
-        """Přečte nové zprávy z procesu (neblokuje)."""
-        if self.hotovo:
-            return
+    def _zpracuj_zpravy(self) -> bool:
+        """Přečte všechny dostupné zprávy z fronty; vrátí True, pokud dorazil konečný stav."""
         while True:
             try:
                 z = self.fronta.get_nowait()
             except queue.Empty:
-                break
+                return False
             except Exception:                           # noqa: BLE001 – rozbitá fronta = proces skončil
-                break
+                return False
             if z[0] == "p":
                 self.frac = min(max(z[1], 0.0), 1.0)
                 if z[2] != self.msg or not self.log:
@@ -85,24 +83,24 @@ class Uloha:
                 self.msg = z[2]
             elif z[0] == "ok":
                 self._dokonci(None)
-                return
+                return True
             elif z[0] == "err":
                 self.tb = z[2]
                 self._dokonci(z[1])
-                return
+                return True
+
+    def obnov(self) -> None:
+        """Přečte nové zprávy z procesu (neblokuje)."""
+        if self.hotovo:
+            return
+        if self._zpracuj_zpravy():
+            return
         if not self.proc.is_alive():
-            time.sleep(0.2)                             # poslední zprávy mohou být ještě v rouře
-            try:
-                z = self.fronta.get_nowait()
-                if z[0] == "ok":
-                    self._dokonci(None)
-                    return
-                if z[0] == "err":
-                    self.tb = z[2]
-                    self._dokonci(z[1])
-                    return
-            except Exception:                           # noqa: BLE001
-                pass
+            # poslední zprávy mohou ještě procházet rourou (dříve se četla jen 1 zpráva, takže předchozí "p"
+            # mohlo zamaskovat finální "ok" a falešně nahlásit pád paměti)
+            time.sleep(0.2)
+            if self._zpracuj_zpravy():
+                return
             self._dokonci(f"Výpočet neočekávaně skončil (kód {self.proc.exitcode}) – nejspíš došla paměť. "
                           "Zkuste hrubší rozlišení rastru nebo menší oblast.")
 
@@ -120,6 +118,15 @@ class Uloha:
         try:
             os.remove(self.soubor)
         except OSError:
+            pass
+        try:
+            if not self.proc.is_alive():
+                self.proc.join(timeout=1)
+        except Exception:                               # noqa: BLE001
+            pass
+        try:
+            self.fronta.close()
+        except Exception:                               # noqa: BLE001
             pass
         self.hotovo = True
 

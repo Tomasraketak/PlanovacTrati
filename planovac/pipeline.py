@@ -141,11 +141,20 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
         z = synthetic.synthetic_dem(grid)
         osm = synthetic.synthetic_osm(grid, stanice_xy)
     else:
-        z = dem.load_dem(grid, vyp.vlastni_dem, lambda m: prog(0.08, m))
         osm_mod.nastav_zdroj(vyp.zdroj_dat)
-        prog(0.15, "Stahuji data OpenStreetMap …")
-        osm = osm_mod.fetch_area(grid.bbox_lonlat(0.005), budovy=vyp.stahovat_budovy,
-                                 chranena=vyp.chranena_uzemi, progress=lambda m: prog(0.2, m))
+        bbox_ll = grid.bbox_lonlat(0.005)
+        prog(0.08, "Stahuji výškový model a mapová data (souběžně) …")
+        with ThreadPoolExecutor(max_workers=2) as ex_io:
+            f_dem = ex_io.submit(dem.load_dem, grid, vyp.vlastni_dem, lambda m: prog(0.10, m))
+            f_osm = ex_io.submit(
+                osm_mod.fetch_area,
+                bbox_ll,
+                vyp.stahovat_budovy,
+                vyp.chranena_uzemi,
+                lambda m: prog(0.18, m),
+            )
+            z = f_dem.result()
+            osm = f_osm.result()
         varovani += osm.varovani
 
     Rmin, Rpref = nav.min_polomer(), nav.doporuceny_polomer()
@@ -154,11 +163,18 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
     n_seg = len(body_xy) - 1
     n_vl = paralelne.pocet_vlaken(vyp.vlakna)
 
-    # parametry jednotlivých bodů: nástupiště, okruh bez penalizace zástavby, váha stanice v DP
+    # parametry jednotlivých bodů: nástupiště, okruh bez penalizace zástavby, váha stanice v DP, podzemní zóny
     delky_nast = [nav.delka_nastupiste_zastavky_m if b.je_zastavka else (nav.delka_nastupiste_m if b.je_stanice else 0.0)
                   for b in body]
     polomery = [nav.polomer_zastavky_m if b.je_zastavka else nav.polomer_stanice_m for b in body if b.je_stanice]
     vahy_st = [0.25 if b.je_zastavka else 1.0 for b in body]
+    g_max = max(nav.max_sklon_promile / 1000.0, 0.005)
+    podzemni_stanice_xy = []
+    for i, b in enumerate(body):
+        if b.je_podzemni:
+            cil_h = abs(b.cilova_vyska_rel_m() or 15.0)
+            r_tun = float(np.clip(cil_h / g_max + delky_nast[i] / 2.0, 400.0, 1500.0))
+            podzemni_stanice_xy.append((body_xy[i][0], body_xy[i][1], r_tun))
     nazvy = [b.nazev for b in body]
     demol_mil = project.vahy.demolice_optimalizace_mil(project.ceny)
     hod_casu = project.vahy.hodnota_casu_mil_min
@@ -215,18 +231,21 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                                         tol=tol, ds=10.0, zony=zony, ref_xy=ref_xy, rmin_useky=rmin_useky,
                                         stanice_zona=zona_st if u else None)
 
-    def stavba_cs(s_tunelem: bool):
-        """(základní, tunel pod městem | None) – náročné vrstvy se počítají jednou."""
-        return build_cost_surfaces(grid, z, osm, stanice_xy, nav, project.vahy, project.soubeh, project.koef,
-                                   project.ceny, polomery, s_tunelem, n_vl)
+    vrstvy_cache: dict = {}
 
-    with paralelne.procesy(n_vl) as pool:
+    def stavba_cs(s_tunelem: bool):
+        """(základní, tunel pod městem | None) – náročné vrstvy se počítají jen jednou (i přes 2. průchod s budovami)."""
+        return build_cost_surfaces(grid, z, osm, stanice_xy, nav, project.vahy, project.soubeh, project.koef,
+                                   project.ceny, polomery, s_tunelem, n_vl,
+                                   podzemni_stanice_xy=podzemni_stanice_xy or None, vrstvy_cache=vrstvy_cache)
+
+    # pro malé náhledové rastry (< 400 tis. buněk) trvá start procesů déle než samotná Dijkstra
+    n_proc = n_vl if grid.nrows * grid.ncols >= 400_000 else 1
+    with paralelne.procesy(n_proc) as pool:
         map_fn = paralelne.map_procesy(pool)
         prog(0.3, f"Počítám nákladovou mapu (zástavba, terén, voda, chráněná území) – {n_vl} vláken …")
         mesta = project.vahy.tunel_pod_mestem
         cs_a, cs_b = stavba_cs(mesta)
-        if cs_b is not None and not siroka_mesta(cs_a.zastavba, grid.res, project.koef.tunel_min_sirka_mesta_m).any():
-            cs_b = None            # v oblasti není dost velké město – varianta s tunelem by nic nezměnila
         kor_a, osa_a, var_a = koridory_a_osa(cs_a, "", map_fn, 0.35, 0.5)
         kor_b = osa_b = None
         if cs_b is not None:
@@ -267,25 +286,31 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
             bud = np.where(zel, 0.0, bud)          # na stávající trati se nebourá
             rr, cc = grid.rowcol(o.xy[:, 0], o.xy[:, 1])
             zast_os = cs_a.zastavba[rr, cc] & ~zel
-            # stanice a zastávky: poloha, délka nástupiště, váha (stanice 1, zastávka 0,25)
+            # stanice a zastávky: poloha, délka nástupiště, váha (stanice 1, zastávka 0,25), umístění a cílová hloubka
             idx = [i for i, b in enumerate(body) if b.je_stanice]
             st_s = [o.body_s[i] for i in idx]
-            st_info = [(delky_nast[i], vahy_st[i]) for i in idx]
+            st_info = [(delky_nast[i], vahy_st[i], body[i].umisteni, body[i].cilova_vyska_rel_m()) for i in idx]
             st_vz = np.zeros(len(s))
-            for sx, (Lp_i, w_i) in zip(st_s, st_info):
+            st_rez = np.zeros(len(s), dtype=np.int8)
+            st_len_arr = np.full(len(s), nav.delka_nastupiste_m)
+            for sx, (Lp_i, w_i, um_i, _) in zip(st_s, st_info):
                 m = np.abs(s - sx) <= Lp_i / 2 + 5.0
                 st_vz[m] = np.maximum(st_vz[m], w_i)
+                st_len_arr[m] = Lp_i
+                rz = vertical.rezim_stanice(um_i)
+                if rz != vertical.REZIM_AUTO:
+                    st_rez[m] = rz
             z_rail = vertical.design_profile(s, z_ter, voda, bud, st_s, nav, project.ceny, demolice_mil=demol_mil,
                                              faktor=f_soub, zastavba=zast_os, stanice_info=st_info)
             h = z_rail - z_ter
             zast_mask = zast_os & (cs_a.stanice_vyjimka[rr, cc] < 0.5)
             an = structures.analyze(o.xy, s, h, voda, reky, bud, osm, nav, project.ceny,
                                     stanice_xy=stanice_xy, zastavba_mask=zast_mask, demolice_mil=demol_mil,
-                                    bez_demolic=zel, zast=zast_os, st=st_vz)
+                                    bez_demolic=zel, zast=zast_os, st=st_vz, stanice_rezim=st_rez, st_len=st_len_arr)
             sleva = costs.sleva_soubeh(s, h, an.typy, f_soub, nav, project.ceny)
             # příplatek za hloubku stanic/zastávek
             podz = 0.0
-            for sx, (Lp_i, w_i) in zip(st_s, st_info):
+            for sx, (Lp_i, w_i, _, _) in zip(st_s, st_info):
                 m = np.abs(s - sx) <= Lp_i / 2
                 if m.any():
                     podz += project.ceny.podzemni_stanice_mil_m * w_i * max(0.0, float(-h[m].min()))
@@ -296,7 +321,7 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
             jizda = traction.compute(s, z_rail, o.krivost, o.body_s, nazvy, je_stanice, nav, project.vlak, None,
                                      traction.limity_useku(body, o.body_s))
             nd = len(an.demolice_idx)
-            cena_m = vertical.best_cost(h, nav, project.ceny, voda, bud, demol_mil, zast_os, st_vz) * f_soub
+            cena_m = vertical.best_cost(h, nav, project.ceny, voda, bud, demol_mil, zast_os, st_vz, st_rez, st_len_arr) * f_soub
             J = (rozp.celkem_mil + project.vahy.penalizace_demolice_mil * project.vahy.budovy * nd
                  + hod_casu * jizda.celkem_s / 60.0)
             return omezeni.Varianta(osa=o, cena_mil=rozp.celkem_mil, demolice=nd, J=J,
@@ -304,18 +329,20 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                                     data=dict(z_ter=z_ter, z_rail=z_rail, an=an, rozp=rozp, jizda=jizda,
                                               cena_m=cena_m, soubeh=soubeh_mod.useky(s, zel, sil), sleva=sleva))
 
-        def objektiv_pro(cs_, kor_, r_dem=None):
+        def priprav_strom_budov(kor_):
+            B = osm.budovy
+            if len(B):
+                pas = unary_union([LineString(c.xy) for c in kor_]).buffer(600)
+                B = B[shapely.contains_xy(pas, B[:, 0], B[:, 1])]
+            return cKDTree(B) if len(B) else None
+
+        def objektiv_pro(cs_, strom_b, r_dem=None):
             """Cíl zpřesnění osy: náklady podél osy (nákladová mapa) + pokuta za každou budovu blíž než r od osy."""
             k = project.koef
             r_dem = r_dem or k.demolice_polomer_m
             mil_na_bunku = max((project.ceny.trat_zaklad_mil_km + project.ceny.technologie_mil_km) / 1000.0 * res, 1e-3)
             P = ((project.ceny.demolice_mil_budova + project.vahy.penalizace_demolice_mil * project.vahy.budovy)
                  * k.demolice_nasobek / mil_na_bunku)
-            B = osm.budovy
-            if len(B):
-                pas = unary_union([LineString(c.xy) for c in kor_]).buffer(600)
-                B = B[shapely.contains_xy(pas, B[:, 0], B[:, 1])]
-            strom_b = cKDTree(B) if len(B) else None
             cost_ = cs_.cost
             nr, nc = cost_.shape
 
@@ -326,8 +353,12 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                 rr, cc = np.clip(rr, 0, nr - 1), np.clip(cc, 0, nc - 1)
                 celkem = float((cost_[rr, cc] * ds_).sum() / res)
                 if strom_b is not None:
-                    dist, _ = cKDTree(xy).query(B, distance_upper_bound=r_dem)
-                    celkem += P * int(np.isfinite(dist).sum())
+                    # dotaz do předpočítaného KD-stromu budov místo opakovaného stavění cKDTree(xy)
+                    d_near, _ = strom_b.query(xy, distance_upper_bound=r_dem)
+                    near = np.flatnonzero(np.isfinite(d_near))
+                    if len(near):
+                        hits = strom_b.query_ball_point(xy[near], r_dem)
+                        celkem += P * len({bi for sub in hits for bi in sub})
                 return celkem
 
             def vhodne(i, a, p, b):
@@ -371,18 +402,33 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                     rezim["u_stanic"] = True
         vybrana_varianta = vybrana               # pro tabulku variant (zpřesnění osy vytvoří nový objekt)
         r_zpres = project.koef.demolice_polomer_m
+        f_obj = f_vh = None
         if zpresnit:
             prog(0.76, "Zpřesňuji osu kolem budov …")
             t_z = time.time()
-            nejlepsi_z = None
-            for nas in (0.8, 1.0, 1.4):          # zkusí několik „šířek pásu“ budov; vyhraje nejlepší skutečné J
-                f_obj, f_vh = objektiv_pro(cs, kor, project.koef.demolice_polomer_m * nas)
-                osa_z = horizontal.zlepsi_osu(vybrana.osa, body_xy, f_obj, vhodne=f_vh)
+            strom_b = priprav_strom_budov(kor)
+
+            def zkus_nas(nas: float):
+                r_n = project.koef.demolice_polomer_m * nas
+                fo, fv = objektiv_pro(cs, strom_b, r_n)
+                osa_z = horizontal.zlepsi_osu(vybrana.osa, body_xy, fo, vhodne=fv)
                 if osa_z is vybrana.osa:
+                    return None
+                return vyhodnot(osa_z), r_n
+
+            nasobky = (0.8, 1.0, 1.4)          # zkusí několik „šířek pásu“ budov; vyhraje nejlepší skutečné J
+            if n_vl > 1:
+                with ThreadPoolExecutor(max_workers=min(n_vl, len(nasobky))) as ex_z:
+                    kandidati_z = list(ex_z.map(zkus_nas, nasobky))
+            else:
+                kandidati_z = [zkus_nas(nas) for nas in nasobky]
+            nejlepsi_z = None
+            for res_z in kandidati_z:
+                if res_z is None:
                     continue
-                v_z = vyhodnot(osa_z)
+                v_z, r_n = res_z
                 if v_z.J < (nejlepsi_z[0].J if nejlepsi_z else vybrana.J) - 1e-6:
-                    nejlepsi_z = (v_z, project.koef.demolice_polomer_m * nas)
+                    nejlepsi_z = (v_z, r_n)
             if nejlepsi_z is not None:
                 v_z, r_zpres = nejlepsi_z
                 zpresneni_zprava.append(
@@ -392,7 +438,7 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                 vybrana = v_z
             else:
                 zpresneni_zprava.append("Zpřesnění osy kolem budov: nic lepšího nenalezeno.")
-            f_obj, f_vh = objektiv_pro(cs, kor, r_zpres)
+            f_obj, f_vh = objektiv_pro(cs, strom_b, r_zpres)
         zaklad = vybrana
         varovani += var_osa
         osa = vybrana.osa
@@ -401,22 +447,36 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
             prog(0.76, "Hledám místa, kde by snížená rychlost výrazně ušetřila …")
 
             def navrhni(zony, kor=kor, osa=osa):
-                o = fit(kor, zony, osa.xy)
-                if zpresnit:
-                    # zkoušky úseků se sníženou rychlostí: lehčí zpřesnění (menší krok a méně průchodů), ať to netrvá věčnost
-                    o = horizontal.zlepsi_osu(o, body_xy, f_obj, vhodne=f_vh, offsets=(-120.0, -40.0, 40.0, 120.0),
-                                              sweeps=2)
-                return o
+                return fit(kor, zony, osa.xy)
+
+            zpresni_cb = None
+            if zpresnit and f_obj is not None:
+                def zpresni_cb(o):
+                    return horizontal.zlepsi_osu(o, body_xy, f_obj, vhodne=f_vh,
+                                                 offsets=(-120.0, -40.0, 40.0, 120.0), sweeps=2)
 
             var, useky_omez, protokol = omezeni.najdi_omezeni(
                 zaklad, [k.xy for k in kor], zaklad.data["cena_m"], res, nav, project.omezeni, navrhni, vyhodnot,
                 project.vahy.penalizace_demolice_mil, progress=lambda m: prog(0.8, m),
-                vlakna=n_vl, hodnota_casu_mil_min=hod_casu)
+                vlakna=n_vl, hodnota_casu_mil_min=hod_casu, zpresni=zpresni_cb)
     osa = var.osa
     protokol = zpresneni_zprava + protokol
     koridory = kor
     z_ter, z_rail, an, rozp, jizda = (var.data[k] for k in ("z_ter", "z_rail", "an", "rozp", "jizda"))
     useky_soubehu, sleva_soubehu = var.data["soubeh"], var.data["sleva"]
+
+    # kontrola dosažených výšek/hloubek pevně zadaných stanic a zastávek
+    for i, b in enumerate(body):
+        cil_rel = b.cilova_vyska_rel_m()
+        if cil_rel is None:
+            continue
+        k_s = min(int(np.searchsorted(osa.s, osa.body_s[i])), len(osa.s) - 1)
+        skut_rel = float(z_rail[k_s] - z_ter[k_s])
+        if abs(skut_rel - cil_rel) > 3.5:
+            varovani.append(
+                f"Stanice/zastávka „{b.nazev}“ má požadované umístění {b.popis_umisteni()}, ale kvůli max. sklonu "
+                f"{nav.max_sklon_promile:g} ‰ bylo dosaženo {skut_rel:+.1f} m vůči terénu."
+            )
 
     prog(0.94, "Porovnávám jízdní doby vlaků …")
     lim = traction.limity_useku(body, osa.body_s)

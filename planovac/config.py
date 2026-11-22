@@ -17,6 +17,15 @@ TYP_ZASTAVKA = "zastávka"        # malá zastávka (kratší nástupiště, lev
 TYP_PRUJEZD = "průjezdní bod"    # trasa musí projít bodem, vlak nezastavuje
 TYPY_BODU = (TYP_STANICE, TYP_ZASTAVKA, TYP_PRUJEZD)
 
+UMISTENI_AUTO = "auto"           # výškové řešení rozhodne samo (až po max_hloubka_stanice_m)
+UMISTENI_POVRCH = "povrchová"    # koleje v úrovni terénu (±2 m)
+UMISTENI_PODZEMNI = "podzemní"   # koleje hloubka_m metrů pod terénem (výchozí 15 m)
+UMISTENI_VYVYSENA = "vyvýšená"   # koleje hloubka_m metrů nad terénem (výchozí 10 m)
+UMISTENI_TYPY = (UMISTENI_AUTO, UMISTENI_POVRCH, UMISTENI_PODZEMNI, UMISTENI_VYVYSENA)
+
+VYCHOZI_HLOUBKA_PODZEMNI_M = 15.0
+VYCHOZI_VYSKA_VYVYSENA_M = 10.0
+
 
 @dataclass
 class Bod:
@@ -27,6 +36,8 @@ class Bod:
     lon: float
     typ: str = TYP_STANICE
     max_rychlost_kmh: float | None = None   # limit rychlosti úseku od tohoto bodu k dalšímu (None = globální)
+    umisteni: str = UMISTENI_AUTO           # auto | povrchová | podzemní | vyvýšená (jen pro stanice/zastávky)
+    hloubka_m: float | None = None          # u podzemní: hloubka pod zemí [m]; u vyvýšené: výška nad zemí [m]
 
     @property
     def je_stanice(self) -> bool:
@@ -36,6 +47,45 @@ class Bod:
     @property
     def je_zastavka(self) -> bool:
         return self.typ == TYP_ZASTAVKA
+
+    @property
+    def je_podzemni(self) -> bool:
+        return self.je_stanice and self.umisteni == UMISTENI_PODZEMNI
+
+    @property
+    def je_vyvysena(self) -> bool:
+        return self.je_stanice and self.umisteni == UMISTENI_VYVYSENA
+
+    @property
+    def je_povrchova(self) -> bool:
+        return self.je_stanice and self.umisteni == UMISTENI_POVRCH
+
+    def cilova_vyska_rel_m(self) -> float | None:
+        """Požadovaná výška kolejí vůči terénu [m] (+ nad, − pod), nebo None při ``auto`` / průjezdním bodě."""
+        if not self.je_stanice or self.umisteni == UMISTENI_AUTO:
+            return None
+        if self.umisteni == UMISTENI_PODZEMNI:
+            h = self.hloubka_m if self.hloubka_m is not None else VYCHOZI_HLOUBKA_PODZEMNI_M
+            return -abs(float(h))
+        if self.umisteni == UMISTENI_VYVYSENA:
+            h = self.hloubka_m if self.hloubka_m is not None else VYCHOZI_VYSKA_VYVYSENA_M
+            return abs(float(h))
+        if self.umisteni == UMISTENI_POVRCH:
+            return 0.0
+        return None
+
+    def popis_umisteni(self) -> str:
+        """Čitelný popisek umístění stanice/zastávky pro GUI a reporty."""
+        if not self.je_stanice or self.umisteni == UMISTENI_AUTO:
+            return "automaticky"
+        if self.umisteni == UMISTENI_PODZEMNI:
+            h = self.hloubka_m if self.hloubka_m is not None else VYCHOZI_HLOUBKA_PODZEMNI_M
+            return f"podzemní (−{h:g} m)"
+        if self.umisteni == UMISTENI_VYVYSENA:
+            h = self.hloubka_m if self.hloubka_m is not None else VYCHOZI_VYSKA_VYVYSENA_M
+            return f"vyvýšená (+{h:g} m)"
+        return "povrchová"
+
 
 
 @dataclass
@@ -365,6 +415,8 @@ class Project:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Project":
+        if d is not None and not isinstance(d, dict):
+            raise ValueError("Neplatný formát projektu (očekáván YAML slovník).")
         d = dict(d or {})
 
         def build(dc, data):
@@ -372,7 +424,19 @@ class Project:
             names = {f.name for f in fields(dc)}
             return dc(**{k: v for k, v in data.items() if k in names})
 
-        body = [build(Bod, b) for b in d.get("body", [])]
+        def build_bod(raw):
+            data = dict(raw or {})
+            if data.get("podzemni") and "umisteni" not in data:
+                data["umisteni"] = UMISTENI_PODZEMNI
+            if data.get("hloubka_m") is not None and data.get("umisteni") in (None, UMISTENI_AUTO):
+                data["umisteni"] = UMISTENI_PODZEMNI
+            b = build(Bod, data)
+            if not b.je_stanice:
+                b.umisteni = UMISTENI_AUTO
+                b.hloubka_m = None
+            return b
+
+        body = [build_bod(b) for b in (d.get("body") or [])]
         vlak_d = dict(d.get("vlak") or {})
         if "pobyt_stanice_min" in vlak_d and "pobyt_stanice_s" not in vlak_d:  # starší projekty
             vlak_d["pobyt_stanice_s"] = float(vlak_d.pop("pobyt_stanice_min")) * 60
@@ -396,7 +460,11 @@ class Project:
 
     @classmethod
     def from_yaml(cls, text: str) -> "Project":
-        return cls.from_dict(yaml.safe_load(text))
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise ValueError(f"Soubor není platný YAML: {e}") from e
+        return cls.from_dict(data)
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(self.to_yaml(), encoding="utf-8")
@@ -411,18 +479,28 @@ class Project:
         err = []
         if len(self.body) < 2:
             err.append("Trasa potřebuje alespoň 2 body (start a cíl).")
+        n = self.navrh
         for i, b in enumerate(self.body):
             if not (-90 <= b.lat <= 90 and -180 <= b.lon <= 180):
                 err.append(f"Bod {i + 1} ({b.nazev}) má neplatné souřadnice.")
             if b.typ not in TYPY_BODU:
                 err.append(f"Bod {i + 1} ({b.nazev}) má neznámý typ '{b.typ}'.")
-            if b.max_rychlost_kmh is not None and not (40 <= b.max_rychlost_kmh <= self.navrh.rychlost_kmh):
-                err.append(f"Limit rychlosti úseku za bodem {i + 1} ({b.nazev}) musí být 40–{self.navrh.rychlost_kmh:.0f} km/h.")
+            if b.max_rychlost_kmh is not None and not (40 <= b.max_rychlost_kmh <= n.rychlost_kmh):
+                err.append(f"Limit rychlosti úseku za bodem {i + 1} ({b.nazev}) musí být 40–{n.rychlost_kmh:.0f} km/h.")
+            if b.umisteni not in UMISTENI_TYPY:
+                err.append(f"Bod {i + 1} ({b.nazev}) má neznámé umístění '{b.umisteni}'.")
+            elif b.je_podzemni and b.hloubka_m is not None and not (3 <= b.hloubka_m <= 150):
+                err.append(f"Hloubka podzemní stanice/zastávky {i + 1} ({b.nazev}) musí být 3–150 m.")
+            elif b.je_vyvysena and b.hloubka_m is not None:
+                if not (3 <= b.hloubka_m <= 80):
+                    err.append(f"Výška vyvýšené stanice/zastávky {i + 1} ({b.nazev}) musí být 3–80 m.")
+                elif n.vyska_estakady_max_m > 0 and b.hloubka_m > n.vyska_estakady_max_m:
+                    err.append(f"Vyvýšená stanice/zastávka {i + 1} ({b.nazev}) má výšku {b.hloubka_m:g} m, "
+                               f"ale max. výška estakády je {n.vyska_estakady_max_m:g} m.")
         if self.body and self.body[0].typ != TYP_STANICE:
             err.append("První bod musí být stanice.")
         if self.body and self.body[-1].typ != TYP_STANICE:
             err.append("Poslední bod musí být stanice.")
-        n = self.navrh
         if not 40 <= n.rychlost_kmh <= 400:
             err.append("Návrhová rychlost musí být 40–400 km/h.")
         if not 1 <= n.max_sklon_promile <= 60:
@@ -432,3 +510,4 @@ class Project:
         if self.vypocet.rozliseni_m < 10:
             err.append("Rozlišení musí být alespoň 10 m.")
         return err
+

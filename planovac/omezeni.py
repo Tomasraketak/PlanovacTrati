@@ -141,11 +141,14 @@ def najdi_omezeni(
     progress: Callable[[str], None] | None = None,
     vlakna: int = 1,
     hodnota_casu_mil_min: float = 0.0,
+    zpresni: Callable[[object], object] | None = None,
 ) -> tuple[Varianta, list[Usek], list[str]]:
     """Vrátí (nejlepší varianta, použité úseky se sníženou rychlostí, protokol).
 
     Kritérium J (cena + penalizace demolic + hodnota času) je v ``Varianta.J``; ztráta jízdní doby tedy
     snižuje přínos úseku se sníženou rychlostí. Zkoušky kandidátů běží ve vláknech.
+    ``zpresni`` (volitelné) se volá až poté, co kandidát skutečně vytvoří přípustný nový úsek – ušetří
+    zbytečné zpřesňování osy u kandidátů, kde se nic nezměnilo.
     """
     protokol: list[str] = []
     pravidla = cfg.aktivni_pravidla()
@@ -177,6 +180,15 @@ def najdi_omezeni(
         if max(u.delka for u in nove) > pr.max_delka_m + 1:
             return (f"km {s0 / 1000:.1f}: úsek by byl delší než {pr.max_delka_m / 1000:.1f} km – zamítnuto",
                     None)
+        if zpresni is not None:
+            osa = zpresni(osa)
+            useky = useky_z_osy(osa, navrh)
+            nove = [u for u in useky if not any(abs(u.s0 - z.s0) < 50 and abs(u.s1 - z.s1) < 50 for z in puvodni)]
+            if not nove:
+                return None
+            if max(u.delka for u in nove) > pr.max_delka_m + 1:
+                return (f"km {s0 / 1000:.1f}: úsek by byl delší než {pr.max_delka_m / 1000:.1f} km – zamítnuto",
+                        None)
         var = vyhodnot(osa)
         dcena = zaklad.cena_mil - var.cena_mil
         ddem = zaklad.demolice - var.demolice
@@ -227,6 +239,8 @@ def najdi_omezeni(
         if progress:
             progress(f"Ověřuji kombinaci {len(prijate)} úseků se sníženou rychlostí …")
         osa = navrhni([(p[0], p[1], p[2]) for p in prijate])
+        if zpresni is not None:
+            osa = zpresni(osa)
         useky = useky_z_osy(osa, navrh)
         var = vyhodnot(osa)
         if (var.J < zaklad.J and var.demolice <= zaklad.demolice and len(useky) <= cfg.max_pocet
@@ -244,3 +258,4 @@ def najdi_omezeni(
         prijate.pop()  # odebrat nejslabší a zkusit znovu
     protokol.append("Žádný úsek se sníženou rychlostí se nevyplatí.")
     return zaklad, [], protokol
+

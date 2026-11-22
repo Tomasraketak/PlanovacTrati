@@ -210,37 +210,74 @@ def stanice_pro_auto(r: Result) -> list[tuple[str, float, float]]:
     return [(b.nazev, b.lat, b.lon) for b in r.project.body if b.je_stanice]
 
 
+def tab_stanice(r: Result) -> pd.DataFrame:
+    """Přehled stanic a zastávek: staničení, terén, niveleta a skutečná hloubka / výška."""
+    s = r.osa.s
+    rows = []
+    for i, (b, bs) in enumerate(zip(r.project.body, r.osa.body_s)):
+        if not b.je_stanice:
+            continue
+        k = min(int(np.searchsorted(s, bs)), len(s) - 1)
+        zt = float(r.z_teren[k])
+        zk = float(r.z_kolej[k])
+        rel = zk - zt
+        if rel < -1.5:
+            skut = f"⬇️ podzemní (−{-rel:.1f} m)"
+        elif rel > 3.5:
+            skut = f"⬆️ vyvýšená (+{rel:.1f} m)"
+        else:
+            skut = "povrchová"
+        rows.append({
+            "Název": b.nazev,
+            "Typ": b.typ,
+            "km": round(bs / 1000.0, 2),
+            "Nastavení": b.popis_umisteni(),
+            "Terén [m n. m.]": round(zt, 1),
+            "Niveleta [m n. m.]": round(zk, 1),
+            "Vůči terénu [m]": round(rel, 1),
+            "Skutečné umístění": skut,
+        })
+    return pd.DataFrame(rows)
+
+
 def tab_auto(r: Result, auto: list, jizda=None) -> pd.DataFrame:
     """Vlak × auto mezi zastávkami jízdního řádu a celkem. ``auto`` = řádky z ``auto.jizda_autem``."""
     jizda = jizda or r.jizda
-    idx = {a.z: i for i, a in enumerate(auto)}
     nazvy = [a.z for a in auto] + ([auto[-1].do] if auto else [])
     rows = []
+    pos = 0
 
-    def radek(z, do, km_v, t_v):
-        if z not in nazvy or do not in nazvy:
-            return None
-        i0, i1 = nazvy.index(z), nazvy.index(do)
-        if i1 <= i0:
-            return None
+    def radek(z, do, km_v, t_v, od_pos=0):
+        try:
+            i0 = nazvy.index(z, od_pos)
+            i1 = nazvy.index(do, i0 + 1)
+        except ValueError:
+            return None, od_pos
         seg = auto[i0:i1]
         km_a, t_a = sum(x.delka_km for x in seg), sum(x.cas_s for x in seg)
         return {"Z": z, "Do": do, "Trať [km]": round(km_v, 1), "Silnice [km]": round(km_a, 1),
                 "Vlak": fmt_cas(t_v), "Auto": fmt_cas(t_a), "Rozdíl [min]": round((t_a - t_v) / 60.0, 1),
                 "Vlak / auto": f"{100 * t_v / max(t_a, 1):.0f} %",
-                "Ø vlak [km/h]": round(km_v / max(t_v / 3600, 1e-9)), "Ø auto [km/h]": round(km_a / max(t_a / 3600, 1e-9))}
+                "Ø vlak [km/h]": round(km_v / max(t_v / 3600, 1e-9)), "Ø auto [km/h]": round(km_a / max(t_a / 3600, 1e-9))}, i1
 
     for x in jizda.radky:
-        rw = radek(x.z, x.do, x.delka_km, x.jizdni_doba_s)
+        rw, pos = radek(x.z, x.do, x.delka_km, x.jizdni_doba_s, pos)
         if rw:
             rows.append(rw)
     if jizda.radky and auto:
         z0, z1 = jizda.radky[0].z, jizda.radky[-1].do
         km = sum(x.delka_km for x in jizda.radky)
-        rw = radek(z0, z1, km, jizda.celkem_s)
-        if rw:
-            rw["Z"], rw["Do"] = "CELKEM", f"{z0} → {z1}"
-            rows.append(rw)
+        # celkem vždy od první stanice po poslední (i při shodných názvech)
+        km_a, t_a = sum(x.delka_km for x in auto), sum(x.cas_s for x in auto)
+        if km_a > 0 or t_a > 0:
+            rows.append({
+                "Z": "CELKEM", "Do": f"{z0} → {z1}", "Trať [km]": round(km, 1), "Silnice [km]": round(km_a, 1),
+                "Vlak": fmt_cas(jizda.celkem_s), "Auto": fmt_cas(t_a),
+                "Rozdíl [min]": round((t_a - jizda.celkem_s) / 60.0, 1),
+                "Vlak / auto": f"{100 * jizda.celkem_s / max(t_a, 1):.0f} %",
+                "Ø vlak [km/h]": round(km / max(jizda.celkem_s / 3600, 1e-9)),
+                "Ø auto [km/h]": round(km_a / max(t_a / 3600, 1e-9)),
+            })
     return pd.DataFrame(rows)
 
 
@@ -307,13 +344,20 @@ def tab_matice(r: Result) -> pd.DataFrame:
     """Tabulka vlak × linka (celkové jízdní doby vč. pobytů)."""
     if not r.matice:
         return pd.DataFrame()
-    linky = list(dict.fromkeys(b.linka for b in r.matice))
+    vlaky = list(dict.fromkeys(b.vlak for b in r.matice))
+    # seskupení po pořadí buněk (funguje i při shodných názvech dvou linek)
+    n_lin = len(r.matice) // max(len(vlaky), 1)
     rows = []
-    for vlak in dict.fromkeys(b.vlak for b in r.matice):
+    for vi, vlak in enumerate(vlaky):
         row = {"Vlak": vlak}
-        for li in linky:
-            b = next(x for x in r.matice if x.vlak == vlak and x.linka == li)
-            row[f"{li} ({b.pocet_zastaveni} zast.)"] = fmt_cas(b.celkem_s)
+        bunky = r.matice[vi * n_lin:(vi + 1) * n_lin]
+        pouzite: dict[str, int] = {}
+        for b in bunky:
+            col = f"{b.linka} ({b.pocet_zastaveni} zast.)"
+            pouzite[col] = pouzite.get(col, 0) + 1
+            if pouzite[col] > 1:
+                col = f"{col} #{pouzite[col]}"
+            row[col] = fmt_cas(b.celkem_s)
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -466,21 +510,36 @@ def build_map(r: Result, cost_layer: bool = True, fit: bool = True):
                  f'display:inline-block">{km / 1000:.0f}</div>')).add_to(fg_km)
     fg_km.add_to(m)
 
-    # stanice a body
-    jr = {st: (pr, od) for st, pr, od, _ in r.jizda.jizdni_rad}
+    # stanice a body (párování s jízdním řádem podle pořadí, funguje i při shodných názvech)
+    jr_list = list(r.jizda.jizdni_rad)
+    jr_idx = 0
     for b, bs in zip(r.project.body, r.osa.body_s):
-        i = int(np.searchsorted(s, bs))
-        i = min(i, len(s) - 1)
+        i = min(int(np.searchsorted(s, bs)), len(s) - 1)
         if b.je_stanice:
-            pr, od = jr.get(b.nazev, (np.nan, np.nan))
-            hloubka = float(r.z_teren[i] - r.z_kolej[i])
-            pod = f"<br>⬇️ pod terénem {hloubka:.0f} m" if hloubka > 1 else ""
+            if jr_idx < len(jr_list):
+                _, pr, od, _ = jr_list[jr_idx]
+                jr_idx += 1
+            else:
+                pr, od = np.nan, np.nan
+            rel = float(r.z_kolej[i] - r.z_teren[i])
+            if rel < -1.5:
+                vyska_txt = f"<br>⬇️ pod terénem {-rel:.1f} m"
+                barva_ik = "darkpurple" if not b.je_zastavka else "purple"
+            elif rel > 3.5:
+                vyska_txt = f"<br>⬆️ nad terénem +{rel:.1f} m"
+                barva_ik = "orange" if not b.je_zastavka else "cadetblue"
+            else:
+                vyska_txt = "<br>povrchová"
+                barva_ik = "green" if b.je_zastavka else "darkblue"
+            nast_txt = f" · nastavení: {b.popis_umisteni()}" if b.umisteni != "auto" else ""
             popup = (f"<b>{'🚏' if b.je_zastavka else '🚉'} {html.escape(b.nazev)}</b> "
-                     f"({'zastávka' if b.je_zastavka else 'stanice'})<br>km {bs / 1000:.2f}"
-                     f"<br>niveleta {r.z_kolej[i]:.0f} m n. m.{pod}"
+                     f"({'zastávka' if b.je_zastavka else 'stanice'}{html.escape(nast_txt)})"
+                     f"<br>km {bs / 1000:.2f}<br>niveleta {r.z_kolej[i]:.0f} m n. m. "
+                     f"(terén {r.z_teren[i]:.0f} m){vyska_txt}"
                      f"<br>příjezd {fmt_cas(pr)} | odjezd {fmt_cas(od)}")
-            folium.Marker([b.lat, b.lon], tooltip=b.nazev, popup=folium.Popup(popup, max_width=260),
-                          icon=folium.Icon(color="green" if b.je_zastavka else "darkblue",
+            tip_extra = f" (⬇️ {-rel:.0f} m)" if rel < -1.5 else (f" (⬆️ +{rel:.0f} m)" if rel > 3.5 else "")
+            folium.Marker([b.lat, b.lon], tooltip=f"{b.nazev}{tip_extra}", popup=folium.Popup(popup, max_width=280),
+                          icon=folium.Icon(color=barva_ik,
                                            icon="pause" if b.je_zastavka else "train", prefix="fa")).add_to(m)
         else:
             folium.CircleMarker([b.lat, b.lon], radius=7, color="#2c3e50", fill=True, fill_color="#f1c40f",
@@ -530,7 +589,7 @@ def build_map(r: Result, cost_layer: bool = True, fit: bool = True):
     plugins.MeasureControl(position="topleft", primary_length_unit="kilometers", secondary_length_unit="meters",
                            primary_area_unit="hectares").add_to(m)
     folium.LayerControl(collapsed=True).add_to(m)
-    if fit:
+    if fit and lat:
         m.fit_bounds([[min(lat), min(lon)], [max(lat), max(lon)]], padding=(20, 20))
     m.get_root().script.add_child(folium.Element(
         f"window.addEventListener('resize', function() {{ {m.get_name()}.invalidateSize(); }});"))
@@ -557,11 +616,26 @@ def fig_profil(r: Result):
         y[np.minimum(edge + 1, len(y) - 1)] = r.z_kolej[np.minimum(edge + 1, len(y) - 1)]
         fig.add_trace(go.Scatter(x=km, y=y, name=NAZVY[t], mode="lines", line=dict(color=BARVY[t], width=4),
                                  connectgaps=False, hovertemplate="km %{x:.2f}<br>niveleta %{y:.1f} m<extra>" + NAZVY[t] + "</extra>"))
+    # střídání výšky popisků, aby se blízké stanice/body nepřekrývaly
+    celk_km = max(float(km[-1]), 1.0)
+    posledni_km = -1e9
+    patro = 0
     for b, bs in zip(r.project.body, r.osa.body_s):
-        fig.add_vline(x=bs / 1000, line=dict(color="#34495e", dash="dot", width=1))
-        fig.add_annotation(x=bs / 1000, y=1.02, yref="paper", text=("🚏 " if b.je_zastavka else "🚉 " if b.je_stanice else "◆ ") + b.nazev,
+        x_km = bs / 1000.0
+        k_i = min(int(np.searchsorted(r.osa.s, bs)), len(r.osa.s) - 1)
+        rel = float(r.z_kolej[k_i] - r.z_teren[k_i])
+        if x_km - posledni_km < 0.09 * celk_km:
+            patro = (patro + 1) % 3
+        else:
+            patro = 0
+        posledni_km = x_km
+        ikona = "🚏 " if b.je_zastavka else ("🚉 " if b.je_stanice else "◆ ")
+        tag = f" (↓{-rel:.0f}m)" if b.je_stanice and rel < -1.5 else (f" (↑{rel:.0f}m)" if b.je_stanice and rel > 3.5 else "")
+        fig.add_vline(x=x_km, line=dict(color="#6c3483" if (b.je_stanice and rel < -1.5) else "#34495e",
+                                        dash="dot", width=1))
+        fig.add_annotation(x=x_km, y=1.02 + 0.065 * patro, yref="paper", text=f"{ikona}{b.nazev}{tag}",
                            showarrow=False, font=dict(size=11))
-    fig.update_layout(height=430, margin=dict(l=50, r=20, t=40, b=40), hovermode="x unified",
+    fig.update_layout(height=450, margin=dict(l=50, r=20, t=62, b=40), hovermode="x unified",
                       xaxis_title="staničení [km]", yaxis_title="nadmořská výška [m]",
                       legend=dict(orientation="h", y=-0.2), template="plotly_white")
     fig.update_yaxes(range=[zmin, float(max(r.z_teren.max(), r.z_kolej.max())) + 30])
@@ -647,7 +721,17 @@ def to_geojson(r: Result) -> str:
                                                         "delka_m": round(float(s[b1] - s[a0]), 1), "barva": BARVY[t]},
                       "geometry": {"type": "LineString", "coordinates": [[p[1], p[0]] for p in latlon[a0:b1 + 1]]}})
     for b, bs in zip(r.project.body, r.osa.body_s):
-        feats.append({"type": "Feature", "properties": {"nazev": b.nazev, "typ": b.typ, "km": round(bs / 1000, 3)},
+        k_i = min(int(np.searchsorted(s, bs)), len(s) - 1)
+        props = {
+            "nazev": b.nazev,
+            "typ": b.typ,
+            "km": round(bs / 1000, 3),
+            "umisteni": b.popis_umisteni(),
+            "teren_m": round(float(r.z_teren[k_i]), 1),
+            "niveleta_m": round(float(r.z_kolej[k_i]), 1),
+            "vyska_nad_terenem_m": round(float(r.z_kolej[k_i] - r.z_teren[k_i]), 1),
+        }
+        feats.append({"type": "Feature", "properties": props,
                       "geometry": {"type": "Point", "coordinates": [b.lon, b.lat]}})
     for u in r.soubeh:
         idx = np.flatnonzero((s >= u.s0) & (s <= u.s1))
@@ -688,8 +772,13 @@ def to_kml(r: Result) -> str:
         out.append(f"<Placemark><name>{NAZVY[t]} km {s[a0] / 1000:.2f}–{s[b1] / 1000:.2f}</name>"
                    f"<styleUrl>#t{t}</styleUrl><LineString><altitudeMode>absolute</altitudeMode>"
                    f"<coordinates>{coords}</coordinates></LineString></Placemark>")
-    for b in r.project.body:
-        out.append(f"<Placemark><name>{html.escape(b.nazev)}</name><Point><coordinates>{b.lon},{b.lat},0"
+    for b, bs in zip(r.project.body, r.osa.body_s):
+        k_i = min(int(np.searchsorted(s, bs)), len(s) - 1)
+        zk = float(r.z_kolej[k_i])
+        rel = zk - float(r.z_teren[k_i])
+        desc = f"{b.typ} · {b.popis_umisteni()} · niveleta {zk:.1f} m n. m. ({rel:+.1f} m vůči terénu)"
+        out.append(f"<Placemark><name>{html.escape(b.nazev)}</name><description>{html.escape(desc)}</description>"
+                   f"<Point><altitudeMode>absolute</altitudeMode><coordinates>{b.lon},{b.lat},{zk:.1f}"
                    f"</coordinates></Point></Placemark>")
     out.append("</Document></kml>")
     return "\n".join(out)
@@ -766,6 +855,7 @@ min. poloměr {r.project.navrh.min_polomer():.0f} m · vygenerováno {datetime.n
 {warn}
 <section><h2>Mapa trasy</h2><iframe srcdoc="{srcdoc}"></iframe></section>
 <section><h2>Podélný profil, sklony a rychlost</h2>{figs}</section>
+<section><h2>Stanice a zastávky (výškové umístění)</h2>{tbl(tab_stanice(r))}</section>
 <section><h2>Souhrn staveb</h2>{tbl(tab_objekty_souhrn(r))}<h3>Rozdělení délky trati</h3>{tbl(tab_useky_typy(r))}</section>
 <section><h2>Seznam objektů</h2>{tbl(tab_objekty(r))}</section>
 <section><h2>Rozpočet (orientační)</h2>{tbl(tab_rozpocet(r))}</section>

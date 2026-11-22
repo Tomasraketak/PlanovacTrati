@@ -3,19 +3,48 @@ demolice a statistiky."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import weakref
 
 import numpy as np
 from scipy.spatial import cKDTree
+from shapely import STRtree
 from shapely.geometry import LineString, MultiLineString, Point
 
 from .config import Ceny, NavrhoveParametry
 from .osm import OsmData
-from .vertical import option_costs
+from .vertical import REZIM_PODZEMNI, REZIM_VYVYSENA, option_costs
 
 UROVEN, NASYP, ZAREZ, ESTAKADA, MOST, TUNEL, HLOUBENY = range(7)
 NAZVY = ["v úrovni terénu", "násyp", "zářez", "estakáda", "most", "tunel", "hloubený tunel"]
 BARVY = ["#95a5a6", "#e67e22", "#6d4c41", "#e74c3c", "#2e86de", "#2c3e50", "#8e44ad"]
 OBJEKTY = (ESTAKADA, MOST, TUNEL, HLOUBENY)
+
+
+# Prostorové indexy (STRtree) pro rychlé vyhodnocování mnoha variant nad stejnými OSM daty.
+# Klíčováno podle id(osm) s weakref.finalize – nezůstává v pickle (beh.py) a uvolní se spolu s OsmData.
+_OSM_INDEX_CACHE: dict[int, dict] = {}
+
+
+def _osm_index(osm: OsmData) -> dict:
+    key = id(osm)
+    sig = (len(osm.reky), len(osm.voda_plochy), len(osm.silnice), len(osm.zeleznice), len(osm.chranena))
+    cached = _OSM_INDEX_CACHE.get(key)
+    if cached is not None and cached["sig"] == sig:
+        return cached
+    idx = {
+        "sig": sig,
+        "reky": STRtree([rl for _, rl in osm.reky]) if osm.reky else None,
+        "voda": STRtree(osm.voda_plochy) if osm.voda_plochy else None,
+        "silnice": STRtree([rl for _, _, rl in osm.silnice]) if osm.silnice else None,
+        "zeleznice": STRtree(osm.zeleznice) if osm.zeleznice else None,
+        "chranena": STRtree([p for _, _, p in osm.chranena]) if osm.chranena else None,
+    }
+    _OSM_INDEX_CACHE[key] = idx
+    try:
+        weakref.finalize(osm, _OSM_INDEX_CACHE.pop, key, None)
+    except TypeError:
+        pass
+    return idx
 
 
 @dataclass
@@ -99,21 +128,24 @@ def water_flags(line: LineString, s: np.ndarray, osm: OsmData) -> tuple[np.ndarr
     """Příznak „nad vodou“ v každém vzorku + seznam křížení vodních toků (s, název)."""
     flag = np.zeros(len(s), dtype=bool)
     reky = []
-    for name, rl in osm.reky:
-        if not line.bounds or not rl.intersects(line):
-            continue
-        for p in _as_points(line.intersection(rl)):
-            sp = line.project(p)
-            reky.append((sp, name or "vodní tok"))
-            flag |= np.abs(s - sp) <= 15.0
-    for poly in osm.voda_plochy:
-        if not poly.intersects(line):
-            continue
-        for seg in _as_lines(line.intersection(poly)):
-            a = line.project(Point(seg.coords[0]))
-            b = line.project(Point(seg.coords[-1]))
-            a, b = min(a, b), max(a, b)
-            flag |= (s >= a - 10) & (s <= b + 10)
+    if not line.bounds:
+        return flag, reky
+    idx = _osm_index(osm)
+    if idx["reky"] is not None:
+        for j in idx["reky"].query(line, predicate="intersects"):
+            name, rl = osm.reky[int(j)]
+            for p in _as_points(line.intersection(rl)):
+                sp = line.project(p)
+                reky.append((sp, name or "vodní tok"))
+                flag |= np.abs(s - sp) <= 15.0
+    if idx["voda"] is not None:
+        for j in idx["voda"].query(line, predicate="intersects"):
+            poly = osm.voda_plochy[int(j)]
+            for seg in _as_lines(line.intersection(poly)):
+                a = line.project(Point(seg.coords[0]))
+                b = line.project(Point(seg.coords[-1]))
+                a, b = min(a, b), max(a, b)
+                flag |= (s >= a - 10) & (s <= b + 10)
     reky.sort()
     return flag, reky
 
@@ -133,15 +165,34 @@ def building_density(xy: np.ndarray, s: np.ndarray, budovy: np.ndarray, radius: 
 
 # ------------------------------------------------------------------ klasifikace
 
-def classify(h: np.ndarray, s: np.ndarray, voda: np.ndarray, bud_na_m: np.ndarray,
-             navrh: NavrhoveParametry, ceny: Ceny, demolice_mil: float | None = None,
-             zast=False, st=0.0) -> np.ndarray:
-    costs = option_costs(h, navrh, ceny, voda, bud_na_m, demolice_mil, zast, st)
+def classify(
+    h: np.ndarray,
+    s: np.ndarray,
+    voda: np.ndarray,
+    bud_na_m: np.ndarray,
+    navrh: NavrhoveParametry,
+    ceny: Ceny,
+    demolice_mil: float | None = None,
+    zast=False,
+    st=0.0,
+    stanice_rezim=0,
+    st_len=400.0,
+) -> np.ndarray:
+    costs = option_costs(h, navrh, ceny, voda, bud_na_m, demolice_mil, zast, st, stanice_rezim, st_len)
     best = np.argmin(costs, axis=0)
     t = np.where(np.abs(h) < 1.5, UROVEN, np.where(h > 0, NASYP, ZAREZ))
     t = np.where(best == 1, ESTAKADA, t)
     t = np.where(best == 2, TUNEL, t)
     t = np.where(best == 3, MOST, t)
+
+    rez = np.broadcast_to(np.asarray(stanice_rezim, dtype=np.int8), h.shape)
+    if (rez == REZIM_PODZEMNI).any():
+        podz_m = (rez == REZIM_PODZEMNI) & (h <= -1.0)
+        hluboky_tun = h <= -navrh.hloubka_tunelu_pod_mestem_m
+        t = np.where(podz_m, np.where(hluboky_tun, TUNEL, HLOUBENY), t)
+    if (rez == REZIM_VYVYSENA).any():
+        vyv_m = (rez == REZIM_VYVYSENA) & (h >= 1.0) & ~np.asarray(voda, dtype=bool)
+        t = np.where(vyv_m, ESTAKADA, t)
 
     def merge_gaps(t, kinds, target, max_gap, allowed_gap_types):
         r = runs(t)
@@ -154,25 +205,43 @@ def classify(h: np.ndarray, s: np.ndarray, voda: np.ndarray, bud_na_m: np.ndarra
     # krátké mezery mezi tunely -> tunel; mezi estakádami -> estakáda
     t = merge_gaps(t, (TUNEL,), TUNEL, 250.0, (ZAREZ, UROVEN, NASYP))
     t = merge_gaps(t, (ESTAKADA, MOST), ESTAKADA, 120.0, (NASYP, UROVEN, ZAREZ))
-    # krátké tunely -> hloubený tunel / zářez
+    # krátké tunely -> hloubený tunel / zářez (u vynucené podzemní stanice nikdy otevřený zářez)
     for val, a, b in runs(t):
         if val == TUNEL and s[b] - s[a] < navrh.min_delka_tunelu_m:
             deep = h[a:b + 1].min() < -navrh.hloubka_zarezu_max_m
-            t[a:b + 1] = HLOUBENY if deep else ZAREZ
-    # krátké estakády -> most
+            je_podz_st = bool((rez[a:b + 1] == REZIM_PODZEMNI).any())
+            t[a:b + 1] = HLOUBENY if (deep or je_podz_st) else ZAREZ
+    # krátké estakády -> most (mimo vynucené vyvýšené stanice)
     for val, a, b in runs(t):
         if val == ESTAKADA and s[b] - s[a] < navrh.min_delka_estakady_m:
-            t[a:b + 1] = MOST
+            if not bool((rez[a:b + 1] == REZIM_VYVYSENA).any()):
+                t[a:b + 1] = MOST
     return t
 
 
-def analyze(xy, s, h, voda, reky, bud_na_m, osm: OsmData, navrh: NavrhoveParametry, ceny: Ceny,
-            stanice_xy: list[tuple[float, float]] | None = None,
-            zastavba_mask: np.ndarray | None = None, demolice_mil: float | None = None,
-            bez_demolic: np.ndarray | None = None, zast=False, st=0.0) -> Analyza:
+def analyze(
+    xy,
+    s,
+    h,
+    voda,
+    reky,
+    bud_na_m,
+    osm: OsmData,
+    navrh: NavrhoveParametry,
+    ceny: Ceny,
+    stanice_xy: list[tuple[float, float]] | None = None,
+    zastavba_mask: np.ndarray | None = None,
+    demolice_mil: float | None = None,
+    bez_demolic: np.ndarray | None = None,
+    zast=False,
+    st=0.0,
+    stanice_rezim=0,
+    st_len=400.0,
+) -> Analyza:
     """``bez_demolic`` – maska vzorků (souběh se stávající tratí), kde se nic nebourá."""
-    t = classify(h, s, voda, bud_na_m, navrh, ceny, demolice_mil, zast, st)
+    t = classify(h, s, voda, bud_na_m, navrh, ceny, demolice_mil, zast, st, stanice_rezim, st_len)
     line = LineString(xy)
+    idx_osm = _osm_index(osm)
 
     useky = []
     for val, a, b in runs(t):
@@ -189,7 +258,7 @@ def analyze(xy, s, h, voda, reky, bud_na_m, osm: OsmData, navrh: NavrhoveParamet
                 u.nazev = ", ".join(names)
     objekty = [u for u in useky if u.typ in OBJEKTY]
 
-    # křížení
+    # křížení (přes prostorový index STRtree)
     def reseni(sp):
         i = min(int(np.searchsorted(s, sp)), len(s) - 1)
         tt = t[i]
@@ -200,13 +269,15 @@ def analyze(xy, s, h, voda, reky, bud_na_m, osm: OsmData, navrh: NavrhoveParamet
         return "mimoúrovňové křížení (nový objekt)"
 
     krizeni = []
-    for trida, nazev, rl in osm.silnice:
-        if rl.intersects(line):
+    if idx_osm["silnice"] is not None:
+        for j in idx_osm["silnice"].query(line, predicate="intersects"):
+            trida, nazev, rl = osm.silnice[int(j)]
             for p in _as_points(line.intersection(rl)):
                 sp = line.project(p)
                 krizeni.append(Krizeni("silnice", sp, f"{nazev or ''} ({trida})".strip(), reseni(sp)))
-    for rl in osm.zeleznice:
-        if rl.intersects(line):
+    if idx_osm["zeleznice"] is not None:
+        for j in idx_osm["zeleznice"].query(line, predicate="intersects"):
+            rl = osm.zeleznice[int(j)]
             for p in _as_points(line.intersection(rl)):
                 sp = line.project(p)
                 krizeni.append(Krizeni("železnice", sp, "železniční trať", reseni(sp)))
@@ -250,16 +321,19 @@ def analyze(xy, s, h, voda, reky, bud_na_m, osm: OsmData, navrh: NavrhoveParamet
 
     # obce v blízkosti
     obce_blizko = []
-    st = [Point(p) for p in (stanice_xy or [])]
+    st_pts = [Point(p) for p in (stanice_xy or [])]
     for name, kind, pt in osm.obce:
+        if kind not in ("city", "town", "village"):
+            continue
         d = line.distance(pt)
-        if d < 1500 and kind in ("city", "town", "village") and not any(pt.distance(q) < 2500 for q in st):
+        if d < 1500 and not any(pt.distance(q) < 2500 for q in st_pts):
             obce_blizko.append((name, float(d), float(line.project(pt))))
     obce_blizko.sort(key=lambda o: o[2])
 
     chran = []
-    for name, lvl, poly in osm.chranena:
-        if poly.intersects(line):
+    if idx_osm["chranena"] is not None:
+        for j in idx_osm["chranena"].query(line, predicate="intersects"):
+            name, lvl, poly = osm.chranena[int(j)]
             inter = line.intersection(poly)
             L = 0.0
             for seg in _as_lines(inter):

@@ -74,53 +74,77 @@ def speed_limit(krivost: np.ndarray, navrh: NavrhoveParametry, vlak: Vlak, ds: f
 
 def simulate(s: np.ndarray, z: np.ndarray, vlim_kmh: np.ndarray, stops: list[float], vlak: Vlak) -> tuple[np.ndarray, np.ndarray]:
     """Vrací (rychlost m/s, čas v každém bodě s)."""
+    import math
+
     n = len(s)
-    vlim = vlim_kmh / 3.6
-    vlim = vlim.copy()
-    stop_idx = [int(np.argmin(np.abs(s - st))) for st in stops]
-    for i in stop_idx:
-        vlim[i] = 0.0
-    ds = np.diff(s)
-    grade = np.diff(z) / np.maximum(ds, 1e-6)
-    m = vlak.hmotnost_t
-    P = vlak.vykon_kw
-    F0 = vlak.max_tazna_sila_kn
+    vlim_arr = vlim_kmh / 3.6
+    vlim = vlim_arr.tolist()
+    for st in stops:
+        vlim[int(np.argmin(np.abs(s - st)))] = 0.0
+    ds_arr = np.diff(s)
+    ds = ds_arr.tolist()
+    grade = (np.diff(z) / np.maximum(ds_arr, 1e-6)).tolist()
+    m = float(vlak.hmotnost_t)
+    P = float(vlak.vykon_kw)
+    F0 = float(vlak.max_tazna_sila_kn)
+    oa, ob, oc = float(vlak.odpor_a_kn), float(vlak.odpor_b_kn), float(vlak.odpor_c_kn)
+    amax = float(vlak.max_zrychleni_ms2)
+    inv_mrot = 1.0 / (m * ROT)
+    mg = m * G
+    sqrt = math.sqrt
 
     # dopředný průchod (rozjezd)
-    vf = np.zeros(n)
-    vf[0] = min(vlim[0], 0.0)
+    vf = [0.0] * n
+    vv = 0.0
     for i in range(n - 1):
-        v = vf[i]
-        vk = v * 3.6
-        F = F0 if v < 0.5 else min(F0, P / v)
-        R = vlak.odpor_a_kn + vlak.odpor_b_kn * vk + vlak.odpor_c_kn * vk * vk
-        a = (F - R - m * G * grade[i]) / (m * ROT)
-        a = min(a, vlak.max_zrychleni_ms2)
-        v2 = v * v + 2 * a * ds[i]
-        vf[i + 1] = min(np.sqrt(max(v2, 0.25)), vlim[i + 1])
+        vk = vv * 3.6
+        if vv < 0.5:
+            F = F0
+        else:
+            fp = P / vv
+            F = fp if fp < F0 else F0
+        R = oa + ob * vk + oc * vk * vk
+        a = (F - R - mg * grade[i]) * inv_mrot
+        if a > amax:
+            a = amax
+        v2 = vv * vv + 2.0 * a * ds[i]
+        vn = sqrt(v2) if v2 > 0.25 else 0.5
+        vl = vlim[i + 1]
+        vv = vn if vn < vl else vl
+        vf[i + 1] = vv
     # zpětný průchod (brzdění)
-    vb = np.empty(n)
-    vb[-1] = 0.0
-    b = vlak.brzdne_zpomaleni_ms2
+    vb = [0.0] * n
+    b2 = 2.0 * float(vlak.brzdne_zpomaleni_ms2)
+    vv = 0.0
     for i in range(n - 2, -1, -1):
-        vb[i] = min(vlim[i], np.sqrt(vb[i + 1] ** 2 + 2 * b * ds[i]))
-    v = np.minimum(vf, vb)
-    vmid = (v[:-1] + v[1:]) / 2
-    dt = ds / np.maximum(vmid, 0.3)
-    t = np.concatenate([[0.0], np.cumsum(dt)])
+        vn = sqrt(vv * vv + b2 * ds[i])
+        vl = vlim[i]
+        vv = vn if vn < vl else vl
+        vb[i] = vv
+    v = np.minimum(np.asarray(vf, dtype=np.float64), np.asarray(vb, dtype=np.float64))
+    vmid = (v[:-1] + v[1:]) * 0.5
+    dt = ds_arr / np.maximum(vmid, 0.3)
+    t = np.empty(n, dtype=np.float64)
+    t[0] = 0.0
+    np.cumsum(dt, out=t[1:])
     return v, t
 
 
 def compute(s, z, krivost, body_s, body_nazvy, je_stanice, navrh: NavrhoveParametry, vlak: Vlak,
-            linka: Linka | None = None, limity=None) -> JizdniDoby:
+            linka: Linka | None = None, limity=None, *, _vlim: np.ndarray | None = None,
+            compute_express: bool = True) -> JizdniDoby:
     """Jízdní doby; ``linka`` určuje, ve kterých stanicích vlak zastavuje (None = ve všech)."""
     ds = float(np.median(np.diff(s))) if len(s) > 1 else 10.0
-    vlim = speed_limit(krivost, navrh, vlak, ds, limity=limity, s=s)
+    vlim = _vlim if _vlim is not None else speed_limit(krivost, navrh, vlak, ds, limity=limity, s=s)
     st_s = [bs for bs, js in zip(body_s, je_stanice) if js]
     st_n = [nm for nm, js in zip(body_nazvy, je_stanice) if js]
     zastavuje = [k in (0, len(st_s) - 1) or linka is None or linka.zastavuje(st_n[k]) for k in range(len(st_s))]
-    v, t = simulate(s, z, vlim, [x for x, zs in zip(st_s, zastavuje) if zs], vlak)
-    ve, te = simulate(s, z, vlim, [st_s[0], st_s[-1]], vlak)
+    stops = [x for x, zs in zip(st_s, zastavuje) if zs]
+    v, t = simulate(s, z, vlim, stops, vlak)
+    if not compute_express or len(stops) <= 2:
+        ve, te = v, t
+    else:
+        ve, te = simulate(s, z, vlim, [st_s[0], st_s[-1]], vlak)
     rez = 1 + vlak.rezerva_pct / 100.0
     pobyt = vlak.pobyt_stanice_s
     idx = [int(np.argmin(np.abs(s - x))) for x in st_s]
@@ -166,10 +190,13 @@ def matice_jizdnich_dob(s, z, krivost, body_s, body_nazvy, je_stanice, navrh: Na
     """Jízdní doby pro každý vlak (předvolby) × každou linku."""
     out = []
     L = (s[-1] - s[0]) / 1000.0
+    ds = float(np.median(np.diff(s))) if len(s) > 1 else 10.0
     for nazev in VLAKY:
         v = Vlak.z_predvolby(nazev, pobyt_stanice_s=zaklad.pobyt_stanice_s, rezerva_pct=zaklad.rezerva_pct)
+        vlim = speed_limit(krivost, navrh, v, ds, limity=limity, s=s)
         for li in linky:
-            j = compute(s, z, krivost, body_s, body_nazvy, je_stanice, navrh, v, li, limity)
+            j = compute(s, z, krivost, body_s, body_nazvy, je_stanice, navrh, v, li, limity,
+                        _vlim=vlim, compute_express=False)
             nz = sum(1 for x in j.jizdni_rad[1:-1] if x[3])
             out.append(BunkaMatice(nazev, li.nazev, j.celkem_s, L / max(j.celkem_s / 3600, 1e-9), nz))
     return out

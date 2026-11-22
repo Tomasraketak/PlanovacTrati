@@ -17,12 +17,15 @@ vloží oblouky, navrhne niveletu a spočítá:
   (do 10 m od okraje dálnice / silnice pro motorová vozidla / I. třídy → −25 %),
 - 🚉 **linky**: zastávkový vlak, expres bez zastavení nebo rychlík jen ve vybraných stanicích – tabulka vlak × linka,
 - 🏙️ **tunel pod městem místo obchvatu** – obě varianty se porovnají podle ceny **i jízdní doby** (500 mil. Kč / min, nastavitelné),
-- 🚏 **malé zastávky** (jen zastávkové vlaky) a **podzemní stanice** (až 15 m pod terénem),
-- 🎛️ samostatná karta **Koeficienty** se všemi cenami, váhami a penalizacemi,
-- ⚡ rastr **20 m** a výpočet na **všech jádrech** procesoru,
+- 🚏 **malé zastávky** a **podzemní / vyvýšené stanice i zastávky** – u každé stanice či zastávky lze zvolit
+  `auto`, `povrchová`, `podzemní` (s vlastní hloubkou 3–150 m pod terénem) nebo `vyvýšená` (na estakádě),
+- ⚖️ **porovnání variant** – uložení více návrhů (např. povrchová vs. podzemní stanice, 200 vs. 320 km/h) se
+  srovnávací tabulkou s rozdíly Δ, společnou mapou všech tras, překrytými podélnými profily, grafem cen a exportem HTML/CSV,
+- 🎛️ samostatná karta **Koeficienty** se všemi cenami, váhami a penalizacemi + rychlé technické předvolby (VRT 320 / 200 / 160 / 120),
+- ⚡ rastr **20 m**, optimalizovaný výpočet na **všech jádrech** (vč. paralelního stahování DEM/OSM a chytré rotace serverů Overpass),
 - 🐢 **úseky se sníženou rychlostí** (max. 4 × 3 km, min. 120 km/h) tam, kde výrazně ušetří nebo zachrání domy,
-- 📈 **podélný profil** a sklony,
-- ⬇️ export do **HTML reportu, GeoJSON, KML (Google Earth), CSV (Excel)**.
+- 📈 **podélný profil**, tabulka výškového umístění stanic a sklony,
+- 📥 import bodů z **GPX / KML** a ⬇️ export do **HTML reportu, GeoJSON, KML (Google Earth), CSV (Excel)**.
 
 ![Výsledek](docs/img/vysledek.png)
 
@@ -72,6 +75,19 @@ py -3 -m venv .venv
 </details>
 
 ---
+
+## 🆕 Novinky v 2.0
+
+- **Podzemní a vyvýšené stanice i zastávky s nastavitelnou hloubkou** – u každé stanice či zastávky lze v panelu
+  vybraného bodu, v tabulce i v YAML (`umisteni: podzemní`, `hloubka_m: 25`) zadat hloubku pod terénem (3–150 m)
+  nebo výšku nad terénem (estakáda). Hluboké stanice se vedou v raženém tunelu bez povrchových demolic, mělčí jako hloubené.
+- **⚖️ Porovnání variant** – nová karta porovná libovolný počet spočítaných variant (rozdíly Δ ceny, délky,
+  jízdní doby, tunelů a demolic, společná mapa, překryté podélné profily, graf cen, obnovení zadání jedním klikem a HTML/CSV export).
+- **Rychlejší výpočty a stahování** – ~3× rychlejší výpočty (optimalizovaná niveleta DP, trakční simulace,
+  prostorové indexy STRtree, sdílená paměť mezi procesy, znovupoužití vrstev nákladové mapy) a paralelní stahování
+  DEM + OSM s chytrým obcházením přetížených serverů Overpass a atomickou cache.
+- **Pohodlnější ovládání** – mapa zadání už při klikání neresetuje přiblížení/posun (tlačítko *🎯 Vycentrovat*),
+  rychlé předvolby parametrů (VRT 320 / 200 / 160 / 120), rychlý start prázdného projektu a import tras z **GPX / KML**.
 
 ## 🆕 Novinky v 1.6
 
@@ -141,7 +157,7 @@ i v Poznámkovém bloku:
 ```yaml
 nazev: Moje trať
 body:
-- {nazev: Město A, lat: 49.00, lon: 14.50, typ: stanice}
+- {nazev: Město A, lat: 49.00, lon: 14.50, typ: stanice, umisteni: podzemní, hloubka_m: 25}
 - {nazev: Zastávka B, lat: 49.10, lon: 14.80, typ: zastávka}
 - {nazev: Bod u řeky, lat: 49.20, lon: 15.00, typ: průjezdní bod}
 - {nazev: Město C, lat: 49.40, lon: 15.60, typ: stanice}
@@ -159,12 +175,12 @@ vahy: {obce: 1.0, budovy: 1.0, teren: 1.0, voda: 1.0, chranena_uzemi: 1.0, delka
 1. **Data** – výškový model Copernicus GLO-30 (AWS Open Data) a OpenStreetMap (Overpass API; při jeho výpadku záložně Overture Maps): zástavba, budovy,
    vody, silnice, železnice, chráněná území. Vše se ukládá do `data/cache/` po pevných dlaždicích (výškový model 1°, vrstvy OSM 0,5°, budovy 0,3°), takže jednou stažené území využije každý další výpočet i projekt a cache přežije i aktualizaci programu.
 2. **Nákladová mapa** – každé buňce rastru se přiřadí „cena za metr trati“ podle zástavby, budov, členitosti terénu,
-   vody a ochrany přírody (s vahami z GUI). Okolí stanic se nepenalizuje.
+   vody a ochrany přírody (s vahami z GUI). Okolí stanic se nepenalizuje; kolem podzemních stanic se navíc vytváří bezdemoliční tunelová zóna.
 3. **Koridor** – Dijkstrův algoritmus najde nejlevnější cestu v elipse povoleného prodloužení; pokud je trasa
    delší než limit, přitlačí se na délku (Lagrangeův multiplikátor).
 4. **Oblouky** – lomená čára → přímé + kružnicové oblouky s R ≥ R_min, stanice na přímé.
 5. **Niveleta** – dynamické programování najde globálně nejlevnější výškové vedení (násyp / zářez / estakáda /
-   tunel / most) při dodržení max. sklonu.
+   tunel / most) při dodržení max. sklonu a zadané hloubky podzemních či výšky vyvýšených stanic.
 6. **Úseky se sníženou rychlostí** – kde osa s velkými oblouky nemůže sledovat koridor, zkusí se na max. 3 km
    menší oblouky (nižší rychlost); použijí se jen při výrazné úspoře nebo menším počtu demolic.
 7. **Analýza** – klasifikace staveb, demolice, křížení, rozpočet, simulace jízdy vybraného vlaku i porovnání vlaků.
@@ -178,7 +194,7 @@ Podrobně: **[docs/ALGORITMUS.md](docs/ALGORITMUS.md)** · Upřesněné zadání
 app.py                 webové GUI (Streamlit)
 planovac/              výpočetní jádro
   config.py            parametry projektu (YAML)
-  dem.py, osm.py       stahování výškového modelu a OSM
+  dem.py, osm.py       stahování výškového modelu a OSM (paralelně + cache)
   costsurface.py       nákladová mapa
   corridor.py          hledání koridoru
   horizontal.py        přímé a oblouky
@@ -188,6 +204,7 @@ planovac/              výpočetní jádro
   traction.py          simulace jízdy, předvolby vlaků, jízdní doby
   omezeni.py           úseky se sníženou rychlostí
   report.py            mapa, grafy, HTML report, exporty
+  varianty.py          snímky a interaktivní porovnání více variant
   pipeline.py, cli.py  orchestrace a příkazová řádka
 projekty/              uložené projekty (YAML)
 docs/                  dokumentace
