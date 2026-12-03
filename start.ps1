@@ -6,6 +6,10 @@
 #   PLANOVAC_BEZ_AKTUALIZACE=1   nestahovat novou verzi, jen spustit
 #   PLANOVAC_BRANCH              vetev (vychozi vychozi vetev repozitare)
 $ErrorActionPreference = 'Continue'   # nativni prikazy (git, pip) pisou do stderr - kontrolujeme jen navratove kody
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13 } catch {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+}
 $Repo = 'https://github.com/Tomasraketak/PlanovacTrati'
 
 function Zprava($t) { Write-Host "[Planovac] $t" -ForegroundColor Cyan }
@@ -88,7 +92,15 @@ function Aktualizuj-Zdroj {
             Zprava 'Aktualizuji program (git pull) ...'
             Push-Location $Slozka
             try {
-                if ($env:PLANOVAC_BRANCH) { git fetch origin $env:PLANOVAC_BRANCH; git checkout $env:PLANOVAC_BRANCH }
+                if ($env:PLANOVAC_BRANCH) {
+                    $b = $env:PLANOVAC_BRANCH
+                    git fetch origin "+refs/heads/${b}:refs/remotes/origin/${b}"
+                    $cur = (git rev-parse --abbrev-ref HEAD 2>$null)
+                    if ($cur -and $cur.Trim() -ne $b) {
+                        git checkout $b 2>$null
+                        if ($LASTEXITCODE -ne 0) { git checkout -b $b --track "origin/$b" }
+                    }
+                }
                 git pull --ff-only
                 if ($LASTEXITCODE -ne 0) {
                     # lokalni zmeny (casto jen konce radku v *.bat) blokuji aktualizaci - odlozit je (git stash list) a zkusit znovu

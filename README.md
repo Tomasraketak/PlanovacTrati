@@ -2,6 +2,18 @@
 
 **Automatický návrh osy vysokorychlostní trati nad výškovým modelem terénu a mapou OpenStreetMap.**
 
+## 🖥️ Zástupce s ikonou na ploše (Windows – 1 příkaz v `cmd`)
+
+Otevřete **Příkazový řádek (`cmd`)** (klávesa `Win`, napište `cmd`, Enter) a vložte tento příkaz:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "iex ((irm 'https://raw.githubusercontent.com/Tomasraketak/PlanovacTrati/main/zastupce.ps1') -join [Environment]::NewLine)"
+```
+
+Na ploše se vytvoří **zástupce „Plánovač tratí“ s ikonou vlaku**. Kdykoli ho rozkliknete, program sám **stáhne nebo aktualizuje repozitář** na nejnovější verzi (při prvním spuštění si doinstaluje vše potřebné) a rovnou se **spustí** v prohlížeči.
+
+---
+
 Zadáte stanice, zastávky a průjezdní body (klikáním do mapy – kdekoli), návrhovou rychlost, maximální sklon,
 o kolik % smí být trať delší než vzdušná čára a co je pro vás důležité (málo tunelů a estakád, nebourat domy,
 vyhnout se vesnicím bez zastávky…). Program sám stáhne výškový model a mapová data, **najde optimální trasu**,
@@ -209,7 +221,8 @@ planovac/              výpočetní jádro
 projekty/              uložené projekty (YAML)
 docs/                  dokumentace
 tests/                 automatické testy (pytest)
-start.ps1 / start.sh (jednopříkazová instalace), install/run/update.bat|.sh, planovac.bat|.sh
+start.ps1 / start.sh (instalace a spuštění), zastupce.ps1 / zastupce.bat + planovac.ico (zástupce na ploše),
+install/run/update.bat|.sh, planovac.bat|.sh
 ```
 
 ## 🧪 Testy (pro vývojáře)
