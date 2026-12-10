@@ -7,11 +7,11 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from .config import TYP_PRUJEZD, TYP_STANICE, TYP_ZASTAVKA, UMISTENI_AUTO, Bod
-from .geo import to_xy
+from .geo import CRS_METRIC, crs_pro_body, to_xy
 
 
-def _xy(b: Bod) -> np.ndarray:
-    x, y = to_xy(b.lon, b.lat)
+def _xy(b: Bod, crs: str = CRS_METRIC) -> np.ndarray:
+    x, y = to_xy(b.lon, b.lat, crs=crs)
     return np.array([x, y])
 
 
@@ -24,10 +24,11 @@ def nejlepsi_pozice(body: list[Bod], lat: float, lon: float, konce_faktor: float
     n = len(body)
     if n == 0:
         return 0
-    p = np.array(to_xy(lon, lat))
-    pts = [_xy(b) for b in body]
     if n == 1:
         return 1
+    crs = crs_pro_body([b.lon for b in body] + [lon], [b.lat for b in body] + [lat])
+    p = np.array(to_xy(lon, lat, crs=crs))
+    pts = [_xy(b, crs) for b in body]
     nejlepsi_i, nejlepsi_c = 1, np.inf
     for i in range(1, n):
         a, b = pts[i - 1], pts[i]
@@ -102,8 +103,9 @@ def nejblizsi_bod(body: list[Bod], lat: float, lon: float, max_m: float = 3000.0
     """Index bodu nejblíž kliknutí (pro výběr klikem na značku), nebo None."""
     if not body:
         return None
-    p = np.array(to_xy(lon, lat))
-    d = [np.hypot(*(p - _xy(b))) for b in body]
+    crs = crs_pro_body([b.lon for b in body] + [lon], [b.lat for b in body] + [lat])
+    p = np.array(to_xy(lon, lat, crs=crs))
+    d = [np.hypot(*(p - _xy(b, crs))) for b in body]
     i = int(np.argmin(d))
     return i if d[i] <= max_m else None
 

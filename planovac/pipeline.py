@@ -19,7 +19,7 @@ from . import soubeh as soubeh_mod
 from . import corridor, costs, dem, horizontal, omezeni, osm as osm_mod, structures, synthetic, traction, vertical
 from .config import TYP_STANICE, Project
 from .costsurface import CostSurface, build_cost_surfaces, siroka_mesta
-from .geo import Grid, to_lonlat, to_xy
+from .geo import CRS_METRIC, Grid, crs_popis, crs_pro_body, to_lonlat, to_xy
 
 log = logging.getLogger(__name__)
 Progress = Callable[[float, str], None]
@@ -58,6 +58,11 @@ class Result:
     sleva_soubeh_mil: float = 0.0
 
     # ----------------------------------------------------------- souhrny
+    @property
+    def crs(self) -> str:
+        """Metrická projekce výpočtu (např. EPSG:32632 / 32633 / 32634)."""
+        return getattr(self.grid, "crs", CRS_METRIC)
+
     @property
     def delka_m(self) -> float:
         return self.osa.delka
@@ -117,7 +122,8 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
     body = project.body
     lon = np.array([b.lon for b in body])
     lat = np.array([b.lat for b in body])
-    bx, by = to_xy(lon, lat)
+    crs = crs_pro_body(lon, lat)
+    bx, by = to_xy(lon, lat, crs=crs)
     body_xy = [(float(x), float(y)) for x, y in zip(bx, by)]
     je_stanice = [b.je_stanice for b in body]
     stanice_xy = [p for p, js in zip(body_xy, je_stanice) if js]
@@ -132,14 +138,16 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
         res *= 1.5
     if res != vyp.rozliseni_m:
         varovani.append(f"Oblast je velká – rozlišení automaticky zhrubeno na {res:.0f} m.")
-    grid = Grid.from_bounds(xmin, ymin, xmax, ymax, res)
-    prog(0.02, f"Oblast {grid.ncols * res / 1000:.0f} × {grid.nrows * res / 1000:.0f} km, rastr {grid.ncols} × {grid.nrows}")
+    grid = Grid.from_bounds(xmin, ymin, xmax, ymax, res, crs=crs)
+    prog(0.02, f"Oblast {grid.ncols * res / 1000:.0f} × {grid.nrows * res / 1000:.0f} km, "
+               f"rastr {grid.ncols} × {grid.nrows} · {crs_popis(crs)}")
 
     # -------------------------------------------------------------- data
     if vyp.demo:
         prog(0.05, "Generuji syntetický terén (demo) …")
         z = synthetic.synthetic_dem(grid)
         osm = synthetic.synthetic_osm(grid, stanice_xy)
+        osm.crs = crs
     else:
         osm_mod.nastav_zdroj(vyp.zdroj_dat)
         bbox_ll = grid.bbox_lonlat(0.005)
@@ -152,6 +160,7 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                 vyp.stahovat_budovy,
                 vyp.chranena_uzemi,
                 lambda m: prog(0.18, m),
+                crs,
             )
             z = f_dem.result()
             osm = f_osm.result()
@@ -190,9 +199,9 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
             if poly.area < 1e4:
                 continue
             ex = np.array(poly.exterior.coords)
-            lo, la = to_lonlat(ex[:, 0], ex[:, 1])
+            lo, la = to_lonlat(ex[:, 0], ex[:, 1], crs=crs)
             prog(f, f"Stahuji budovy v koridoru trati ({i + 1}/{len(parts)}) …")
-            new.append(osm_mod.fetch_buildings_corridor(list(zip(lo, la)), lambda m: prog(f, m)))
+            new.append(osm_mod.fetch_buildings_corridor(list(zip(lo, la)), lambda m: prog(f, m), crs=crs))
         if new:
             osm.budovy = np.unique(np.vstack(new).round(1), axis=0)
 

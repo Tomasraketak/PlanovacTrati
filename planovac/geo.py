@@ -1,41 +1,96 @@
-"""Geografické pomůcky: projekce WGS84 <-> UTM 33N a pravidelná rastrová mřížka."""
+"""Geografické pomůcky: projekce WGS84 <-> UTM (automatická zóna pro ČR i sousední země) a pravidelná rastrová mřížka."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import math
+import re
 
 import numpy as np
 from pyproj import Transformer
 from scipy import ndimage
 
-# UTM zóna 33N pokrývá celé Česko (12°–18° v. d.) s malým zkreslením délek.
+# Výchozí metrická projekce (UTM zóna 33N, pokrývá celé Česko 12°–18° v. d.).
+# Pro projekty v sousedních zemích (DE/AT: 31N–33N, SK/PL: 33N–35N) se zóna volí automaticky.
 CRS_METRIC = "EPSG:32633"
 CRS_WGS84 = "EPSG:4326"
 
-
-@lru_cache(maxsize=1)
-def _fwd() -> Transformer:
-    return Transformer.from_crs(CRS_WGS84, CRS_METRIC, always_xy=True)
-
-
-@lru_cache(maxsize=1)
-def _inv() -> Transformer:
-    return Transformer.from_crs(CRS_METRIC, CRS_WGS84, always_xy=True)
-
-
-def to_xy(lon, lat):
-    """WGS84 (lon, lat) -> metrické (x, y)."""
-    return _fwd().transform(lon, lat)
+# ČR a všechny sousední země (pro vyhledávání, výchozí pohledy mapy a popisky)
+PODPOROVANE_ZEME: dict[str, dict] = {
+    "cz": {"nazev": "Česko", "vlajka": "🇨🇿", "center": [49.8, 15.5], "zoom": 8},
+    "sk": {"nazev": "Slovensko", "vlajka": "🇸🇰", "center": [48.7, 19.7], "zoom": 8},
+    "at": {"nazev": "Rakousko", "vlajka": "🇦🇹", "center": [47.6, 13.8], "zoom": 7},
+    "de": {"nazev": "Německo", "vlajka": "🇩🇪", "center": [51.1, 10.4], "zoom": 6},
+    "pl": {"nazev": "Polsko", "vlajka": "🇵🇱", "center": [52.0, 19.1], "zoom": 6},
+}
+STATY_KODY: tuple[str, ...] = tuple(PODPOROVANE_ZEME)
+VYCHOZI_POHLED_MAPY: tuple[list[float], int] = ([50.0, 15.5], 6)
 
 
-def to_lonlat(x, y):
-    """Metrické (x, y) -> WGS84 (lon, lat)."""
-    return _inv().transform(x, y)
+def utm_crs(lon: float, lat: float = 50.0) -> str:
+    """Vrátí standardní EPSG kód UTM zóny (WGS84) pro danou polohu.
+
+    Pokrývá ČR (UTM 33N) i všechny sousední země – Německo a Rakousko (31N–33N),
+    Slovensko a Polsko (33N–35N) – i jakoukoli jinou oblast na Zemi.
+    """
+    zona = int(math.floor((float(lon) + 180.0) / 6.0)) % 60 + 1
+    return f"EPSG:{32600 + zona if float(lat) >= 0.0 else 32700 + zona}"
 
 
-def xy_array_to_latlon(xy: np.ndarray) -> list[list[float]]:
+def crs_pro_body(lons, lats=None) -> str:
+    """Vybere jednu optimální UTM zónu podle středu zadaných bodů trasy.
+
+    Pro trasy v ČR vrací ``EPSG:32633``; pro trasy v sousedních zemích či přes hranice
+    vybere nejbližší UTM zónu s minimálním zkreslením délek, ploch a poloměrů oblouků.
+    """
+    lo = np.asarray(list(lons), dtype=float)
+    if lo.size == 0:
+        return CRS_METRIC
+    la = np.asarray(list(lats), dtype=float) if lats is not None else np.full_like(lo, 50.0)
+    rad = np.deg2rad(lo)
+    mean_lon = float(np.rad2deg(np.arctan2(np.mean(np.sin(rad)), np.mean(np.cos(rad)))))
+    mean_lat = float(np.mean(la)) if la.size else 50.0
+    return utm_crs(mean_lon, mean_lat)
+
+
+def utm_zona(crs: str) -> int | None:
+    """Číslo UTM zóny z kódu ``EPSG:326xx`` / ``EPSG:327xx``, jinak None."""
+    m = re.fullmatch(r"EPSG:(326|327)(\d{2})", str(crs).strip().upper())
+    return int(m.group(2)) if m else None
+
+
+def crs_popis(crs: str) -> str:
+    """Čitelný popisek projekce pro GUI a reporty (např. ``UTM 32N (EPSG:32632)``)."""
+    m = re.fullmatch(r"EPSG:(326|327)(\d{2})", str(crs).strip().upper())
+    if m:
+        hemi = "N" if m.group(1) == "326" else "S"
+        return f"UTM {int(m.group(2))}{hemi} ({crs})"
+    return str(crs)
+
+
+@lru_cache(maxsize=64)
+def _fwd(crs: str = CRS_METRIC) -> Transformer:
+    return Transformer.from_crs(CRS_WGS84, crs, always_xy=True)
+
+
+@lru_cache(maxsize=64)
+def _inv(crs: str = CRS_METRIC) -> Transformer:
+    return Transformer.from_crs(crs, CRS_WGS84, always_xy=True)
+
+
+def to_xy(lon, lat, crs: str = CRS_METRIC):
+    """WGS84 (lon, lat) -> metrické (x, y) v zadaném CRS (výchozí UTM 33N)."""
+    return _fwd(crs).transform(lon, lat)
+
+
+def to_lonlat(x, y, crs: str = CRS_METRIC):
+    """Metrické (x, y) v zadaném CRS -> WGS84 (lon, lat)."""
+    return _inv(crs).transform(x, y)
+
+
+def xy_array_to_latlon(xy: np.ndarray, crs: str = CRS_METRIC) -> list[list[float]]:
     """Pole Nx2 (x, y) -> seznam [lat, lon] pro Leaflet."""
-    lon, lat = to_lonlat(xy[:, 0], xy[:, 1])
+    lon, lat = to_lonlat(xy[:, 0], xy[:, 1], crs=crs)
     return [[float(a), float(b)] for a, b in zip(lat, lon)]
 
 
@@ -48,12 +103,13 @@ class Grid:
     res: float
     nrows: int
     ncols: int
+    crs: str = CRS_METRIC
 
     @classmethod
-    def from_bounds(cls, xmin, ymin, xmax, ymax, res) -> "Grid":
+    def from_bounds(cls, xmin, ymin, xmax, ymax, res, crs: str = CRS_METRIC) -> "Grid":
         ncols = int(np.ceil((xmax - xmin) / res))
         nrows = int(np.ceil((ymax - ymin) / res))
-        return cls(float(xmin), float(ymin + nrows * res), float(res), nrows, ncols)
+        return cls(float(xmin), float(ymin + nrows * res), float(res), nrows, ncols, crs)
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -101,10 +157,12 @@ class Grid:
     def bbox_lonlat(self, margin_deg: float = 0.0) -> tuple[float, float, float, float]:
         """Obalový obdélník rastru ve WGS84 (west, south, east, north)."""
         xmin, ymin, xmax, ymax = self.bounds
-        xs = np.array([xmin, xmax, xmin, xmax, (xmin + xmax) / 2, (xmin + xmax) / 2])
-        ys = np.array([ymin, ymin, ymax, ymax, ymin, ymax])
-        lon, lat = to_lonlat(xs, ys)
-        return (min(lon) - margin_deg, min(lat) - margin_deg, max(lon) + margin_deg, max(lat) + margin_deg)
+        mx, my = (xmin + xmax) / 2, (ymin + ymax) / 2
+        xs = np.array([xmin, xmax, xmin, xmax, mx, mx, xmin, xmax])
+        ys = np.array([ymin, ymin, ymax, ymax, ymin, ymax, my, my])
+        lon, lat = to_lonlat(xs, ys, crs=self.crs)
+        return (float(min(lon)) - margin_deg, float(min(lat)) - margin_deg,
+                float(max(lon)) + margin_deg, float(max(lat)) + margin_deg)
 
 
 def polyline_length(xy: np.ndarray) -> float:

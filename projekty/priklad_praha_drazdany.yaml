@@ -1,0 +1,55 @@
+nazev: Příklad – VRT Praha – Drážďany (CZ/DE)
+popis: Přeshraniční ukázkový projekt (Česko → Německo, 320 km/h, ICE 3) přes Krušné hory do Drážďan.
+body:
+- nazev: Praha hl. n.
+  lat: 50.08310
+  lon: 14.43520
+  typ: stanice
+- nazev: Ústí nad Labem
+  lat: 50.65940
+  lon: 14.04390
+  typ: stanice
+- nazev: Drážďany (Dresden Hbf)
+  lat: 51.04056
+  lon: 13.73203
+  typ: stanice
+navrh:
+  rychlost_kmh: 320.0
+  max_sklon_promile: 25.0
+  max_sklon_stanice_promile: 2.0
+  delka_nastupiste_m: 400.0
+  max_prodlouzeni_pct: 15.0
+vahy:
+  obce: 1.0
+  budovy: 1.0
+  teren: 1.0
+  voda: 1.0
+  chranena_uzemi: 1.0
+  delka: 1.0
+vlak:
+  nazev: ICE 3 (8 vozů)
+  hmotnost_t: 435.0
+  vykon_kw: 8000.0
+  max_tazna_sila_kn: 300.0
+  max_zrychleni_ms2: 0.6
+  brzdne_zpomaleni_ms2: 0.7
+  max_rychlost_kmh: 320.0
+  odpor_a_kn: 4.0
+  odpor_b_kn: 0.035
+  odpor_c_kn: 0.0005
+  nedostatek_prevyseni_mm: 0.0
+  pobyt_stanice_s: 90.0
+  rezerva_pct: 7.0
+linky:
+- nazev: Zastávkový (všechny stanice)
+  zastavky: []
+  vsechny: true
+- nazev: Expres (Praha – Drážďany)
+  zastavky: []
+  vsechny: false
+vypocet:
+  rozliseni_m: 50.0
+  demo: false
+  stahovat_budovy: false
+  chranena_uzemi: true
+  okraj_km: 5.0

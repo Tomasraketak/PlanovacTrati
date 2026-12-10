@@ -18,7 +18,7 @@ import html
 import numpy as np
 import pandas as pd
 
-from .geo import xy_array_to_latlon
+from .geo import CRS_METRIC, VYCHOZI_POHLED_MAPY, xy_array_to_latlon
 from .pipeline import Result
 from . import report
 from .traction import fmt_cas
@@ -70,7 +70,8 @@ def vytvor_snimek(r: Result, nazev: str | None = None, cislo: int = 1) -> Varian
     idx = np.arange(0, n_pts, krok)
     if idx[-1] != n_pts - 1:
         idx = np.append(idx, n_pts - 1)
-    latlon = xy_array_to_latlon(r.osa.xy[idx])
+    crs = getattr(r.grid, "crs", CRS_METRIC)
+    latlon = xy_array_to_latlon(r.osa.xy[idx], crs=crs)
     stanice = []
     for b, bs in zip(r.project.body, r.osa.body_s):
         if not b.je_stanice:
@@ -149,7 +150,8 @@ def mapa_porovnani(snimky: list[VariantaSnimek]):
     all_lat = [p[0] for sn in snimky for p in sn.latlon]
     all_lon = [p[1] for sn in snimky for p in sn.latlon]
     if not all_lat:
-        return folium.Map(location=[49.8, 15.5], zoom_start=8)
+        center, zoom_def = VYCHOZI_POHLED_MAPY
+        return folium.Map(location=center, zoom_start=zoom_def)
     span = max(max(all_lon) - min(all_lon), (max(all_lat) - min(all_lat)) * 1.5, 1e-3)
     zoom = int(np.clip(np.floor(np.log2(360.0 / span * 2.6)), 5, 15))
     m = folium.Map(location=[(min(all_lat) + max(all_lat)) / 2, (min(all_lon) + max(all_lon)) / 2],

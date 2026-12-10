@@ -22,15 +22,19 @@ a nainstalovat aktualizace, restartovat či ukončit program a smazat stažená 
 | 🔵 **stanice** | vlak zde zastavuje; trať je zde přímá a vodorovná v délce nástupiště; zástavba v okolí (výchozí 2 km) se nepenalizuje, takže trať může vést do města |
 | 🔶 **průjezdní bod** | trasa musí projít tímto místem (např. koridor podél dálnice, překonání údolí na určitém místě, obejití obce zvolenou stranou), vlak nezastavuje |
 
-### Klikání do mapy
-- **Režim nad mapou**: *🚉 Stanice* / *◆ Průjezdní bod* – každý klik do mapy přidá bod daného typu.
+### Klikání do mapy a sousední země ČR
+- Program funguje v **ČR i všech sousedních zemích (Slovensko, Rakousko, Německo, Polsko)** včetně přeshraničních
+  tras (např. *Praha – Drážďany*, *Ostrava – Katovice – Krakov*, *Brno – Vídeň / Bratislava*). Nad mapou jsou
+  tlačítka pro rychlé přiblížení na zvolenou zemi (`🇪🇺 Region`, `🇨🇿 CZ`, `🇸🇰 SK`, `🇦🇹 AT`, `🇩🇪 DE`, `🇵🇱 PL`)
+  a program automaticky vybere odpovídající metrickou projekci UTM (31N–35N) i mapová a výšková data.
+- **Režim nad mapou**: *🚉 Stanice* / *🚏 Zastávka* / *◆ Průjezdní bod* – každý klik do mapy přidá bod daného typu.
   Program ho **sám vloží do pořadí** tam, kde nejméně prodlouží trasu (průjezdní bod mezi Třeboní a
   Jindřichovým Hradcem se tedy zařadí mezi ně), a **pojmenuje ho podle nejbližší obce**.
 - **✋ Vybrat bod** (nebo kdykoli klik na značku): vpravo se ukáže panel – přejmenovat, přepnout stanice ↔
-  průjezdní bod, **📍 Přesunout** (další klik do mapy bod přesune), **⬆️/⬇️** změnit pořadí, **🗑️ Smazat**.
+  zastávka ↔ průjezdní bod, **📍 Přesunout** (další klik do mapy bod přesune), **⬆️/⬇️** změnit pořadí, **🗑️ Smazat**.
 - **↩️ Zpět** vrátí poslední změnu bodů.
-- Body lze přidat i z **vyhledávání podle názvu** (tlačítka „Přidat jako stanici / jako průjezdní bod“) nebo
-  upravit přímo v tabulce pod mapou. První a poslední bod musí být stanice.
+- Body lze přidat i z **vyhledávání podle názvu** (s filtrem země ČR / SK / AT / DE / PL, nebo všechny najednou)
+  či upravit přímo v tabulce pod mapou. První a poslední bod musí být stanice.
 
 ## Parametry
 
@@ -144,7 +148,7 @@ chybě se použije **OSRM** (veřejné, bez dopravní situace). Z příkazové �
 
 ### 🚆 Vlak
 Vyberte vlak: **RegioPanter (ČD 640)**, **Railjet**, **ComfortJet (Škoda 109E + vozy, 200 km/h)**, **Pendolino (ČD 680, naklápěcí – rychleji v obloucích)**,
-**ICE 3**, **TGV Euroduplex**, nebo *vlastní*. Předvolby mají orientační reálné parametry (výkon, hmotnost,
+**Pendolino PKP (ED250, 250 km/h)**, **ICE 3**, **TGV Euroduplex**, nebo *vlastní*. Předvolby mají orientační reálné parametry (výkon, hmotnost,
 tažná síla, zrychlení, brzdění, jízdní odpory); lze je upravit v *Parametry vozidla*. Pobyt v každé zastávce je
 výchozích **90 s**. Po výpočtu ukazuje karta *⏱️ Jízdní doby* **porovnání všech vlaků** a jízdní řád pro kterýkoli
 z nich – bez nutnosti přepočítávat trať.
@@ -152,12 +156,12 @@ z nich – bez nutnosti přepočítávat trať.
 ### 🖥️ Výpočet a data
 - **Rozlišení rastru**: 100 m = rychlý náhled, 50 m = rychlé, **20 m = doporučeno** (detail), 10–15 m jen s velkou RAM.
   Pod volbou je odhad počtu buněk a paměti. Výpočet běží na všech jádrech (*Počet vláken*). Zdrojový výškový
-  model má 30 m, takže 20 m zpřesňuje hlavně polohu osy a obcházení zástavby; skutečný detail terénu dá vlastní DMR 5G.
+  model má 30 m, takže 20 m zpřesňuje hlavně polohu osy a obcházení zástavby; skutečný detail terénu dá vlastní DEM.
 - **Demo režim**: syntetický terén bez internetu.
 - **Stahovat budovy v celé oblasti**: standardně vypnuto – program nejdřív najde trasu podle zástavby, pak stáhne
   budovy v pásu 1,2 km kolem ní a návrh zopakuje už s ohledem na jednotlivé domy. Zapnutí stáhne budovy v celé
   oblasti (u velkých oblastí trvá desítky minut kvůli limitům Overpass API).
-- **Vlastní DEM**: cesta k GeoTIFF s přesnějším výškovým modelem (např. DMR 5G od ČÚZK).
+- **Vlastní DEM**: cesta k GeoTIFF s přesnějším výškovým modelem (např. DMR 5G ČÚZK, DMR 5.0 SK, DGM DE, ALS AT, NMT PL).
 
 ## Výsledky
 

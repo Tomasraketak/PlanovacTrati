@@ -1,9 +1,9 @@
 """Digitální model terénu (DEM).
 
-Výchozí zdroj: Copernicus DEM GLO-30 (rozlišení ~30 m, volně dostupný, AWS Open Data).
+Výchozí zdroj: Copernicus DEM GLO-30 (rozlišení ~30 m, volně dostupný, AWS Open Data, globální pokrytí).
 Dlaždice 1°×1° se stáhnou do ``data/cache/dem`` a poté se slijí a převzorkují
-do metrické mřížky UTM 33N v rozlišení zvoleném uživatelem.
-Alternativně lze zadat vlastní GeoTIFF (např. DMR 5G od ČÚZK).
+do metrické mřížky UTM (zvolené automaticky podle oblasti) v rozlišení zvoleném uživatelem.
+Alternativně lze zadat vlastní GeoTIFF (např. DMR 5G ČÚZK, DMR 5.0 SK, DGM DE, ALS AT, NMT PL).
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import numpy as np
 import requests
 from scipy import ndimage
 
-from .geo import CRS_METRIC, Grid
+from .geo import Grid
 from .paths import cache_dir
 
 log = logging.getLogger(__name__)
@@ -107,7 +107,7 @@ def _reproject_into(src_path: Path, grid: Grid, dst: np.ndarray) -> None:
             source=rasterio.band(src, 1),
             destination=tmp,
             dst_transform=grid.transform,
-            dst_crs=CRS_METRIC,
+            dst_crs=grid.crs,
             dst_nodata=np.nan,
             resampling=resampling,
             src_nodata=src.nodata,
