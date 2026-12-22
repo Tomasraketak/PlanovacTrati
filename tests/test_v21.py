@@ -3,7 +3,8 @@ import json
 import zlib
 
 import numpy as np
-from shapely.geometry import LineString, Polygon
+import pytest
+from shapely.geometry import LineString, Point, Polygon
 
 from planovac import dem, omezeni, osm, pipeline, zdroje
 from planovac.config import NavrhoveParametry, Project
@@ -167,3 +168,24 @@ def test_dekodovani_bloku_vyskoveho_modelu(tmp_path):
         data = f.read_bytes()[p.dataoffsets[0]:p.dataoffsets[0] + p.databytecounts[0]]
     assert np.array_equal(dem._dekoduj_blok(data, 64, 64), a)
     assert zlib.decompress(data)
+
+
+# --------------------------------------------------------------------------- spolu s podporou sousedních zemí
+
+
+@pytest.mark.parametrize("a,b", [((11.558, 48.140), (12.120, 47.856)), ((19.948, 50.068), (20.985, 50.012))])
+def test_data_se_stahuji_ve_spravne_zemi(a, b):
+    """Elipsy se musí převádět ze zóny výpočtu, jinak by se stahovalo území o stovky km vedle."""
+    from planovac import geo
+
+    crs = geo.crs_pro_body([a[0], b[0]], [a[1], b[1]])
+    assert crs != geo.CRS_METRIC
+    pts = [tuple(map(float, geo.to_xy(*p, crs=crs))) for p in (a, b)]
+    obl = pipeline._oblast_dat(pts, 1.2, 1000.0, crs)
+    assert obl.contains(Point(a)) and obl.contains(Point(b))
+
+
+def test_spolecny_dotaz_zna_znacky_sousednich_zemi():
+    assert osm._vrstvy_prvku({"type": "way", "tags": {"waterway": "riverbank"}}) == {"vodstvo"}
+    assert osm._vrstvy_prvku({"type": "relation", "tags": {"waterway": "riverbank"}}) == {"vodstvo"}
+    assert osm._vrstvy_prvku({"type": "way", "tags": {"boundary": "national_park"}}) == {"chráněná území"}

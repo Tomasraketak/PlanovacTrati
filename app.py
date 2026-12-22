@@ -40,11 +40,11 @@ from planovac.config import (
     Linka,
     Project,
 )
-from planovac.geo import to_xy
+from planovac.geo import CRS_METRIC, PODPOROVANE_ZEME, VYCHOZI_POHLED_MAPY, crs_popis, crs_pro_body, to_xy
 from planovac.paths import OUTPUT_DIR, PROJECTS_DIR, ROOT, bezpecny_nazev_souboru
 
 st.set_page_config(page_title="Plánovač tratí", page_icon="🚄", layout="wide",
-                   menu_items={"About": f"Plánovač tratí {__version__} – návrh osy VRT nad výškovým modelem a OSM."})
+                   menu_items={"About": f"Plánovač tratí {__version__} – návrh osy VRT nad výškovým modelem a OSM (ČR i sousední země)."})
 
 diagnostika.zapni_faulthandler()
 diagnostika.hlidej_varovani()
@@ -88,7 +88,7 @@ def _default_project() -> Project:
 
 def _spocitej_pohled_mapy(body: list[Bod]):
     if not body:
-        return [49.8, 15.5], 8, None
+        return list(VYCHOZI_POHLED_MAPY[0]), VYCHOZI_POHLED_MAPY[1], None
     lats = [b.lat for b in body]
     lons = [b.lon for b in body]
     center = [float(np.mean(lats)), float(np.mean(lons))]
@@ -116,8 +116,8 @@ def _init_state():
     ss.setdefault("body_ver", 0)
     ss.setdefault("widget_ver", 0)
     ss.setdefault("mapa_ver", 0)
-    ss.setdefault("mapa_center", [49.8, 15.5])
-    ss.setdefault("mapa_zoom", 8)
+    ss.setdefault("mapa_center", list(VYCHOZI_POHLED_MAPY[0]))
+    ss.setdefault("mapa_zoom", VYCHOZI_POHLED_MAPY[1])
     ss.setdefault("mapa_bounds", None)
     ss.setdefault("hledani", [])
     ss.setdefault("posledni_klik", None)
@@ -184,15 +184,15 @@ def odhad_rastru(P: Project) -> str:
     try:
         if len(P.body) < 2:
             return ""
-        from planovac.geo import to_xy as _xy
         from planovac.pipeline import _area_bounds
 
-        pts = [_xy(b.lon, b.lat) for b in P.body]
+        crs = crs_pro_body([b.lon for b in P.body], [b.lat for b in P.body])
+        pts = [to_xy(b.lon, b.lat, crs=crs) for b in P.body]
         x0, y0, x1, y1 = _area_bounds(pts, 1 + P.navrh.max_prodlouzeni_pct / 100.0, P.vypocet.okraj_km * 1000)
         n = (x1 - x0) * (y1 - y0) / P.vypocet.rozliseni_m ** 2 / 1e6
         return (f"📐 Oblast {(x1 - x0) / 1000:.0f} × {(y1 - y0) / 1000:.0f} km → ≈ {n:.1f} mil. buněk, "
-                f"paměť ≈ {0.35 * n:.1f} GB" + (" ⚠️ nad pojistkou, rozlišení se zhrubí"
-                                               if n > P.vypocet.max_bunek_mil else ""))
+                f"paměť ≈ {0.35 * n:.1f} GB · {crs_popis(crs)}"
+                + (" ⚠️ nad pojistkou, rozlišení se zhrubí" if n > P.vypocet.max_bunek_mil else ""))
     except Exception:
         return ""
 
@@ -380,7 +380,9 @@ with st.sidebar:
         w(vy, "chranena_uzemi", "Stahovat chráněná území", "check")
         w(vy, "okraj_km", "Okraj oblasti [km]", min_value=0.0, max_value=30.0, step=1.0)
         w(vy, "tolerance_zjednoduseni_m", "Tolerance zjednodušení osy [m]", min_value=20.0, max_value=1000.0, step=10.0)
-        w(vy, "vlastni_dem", "Vlastní DEM (cesta ke GeoTIFF, nepovinné)", "text")
+        w(vy, "vlastni_dem", "Vlastní DEM (cesta ke GeoTIFF, nepovinné)", "text",
+          help="GeoTIFF v libovolné projekci (např. DMR 5G ČÚZK, DMR 5.0 SK, DGM DE, ALS AT, NMT PL). "
+               "Prázdné = automaticky Copernicus DEM GLO-30.")
 
     st.caption(odhad_rastru(P))
 
@@ -501,7 +503,7 @@ def koeficienty_tab():
             st.markdown("**Chráněná území a souběh**")
             w(k, "pen_chranena_np", "NP, NPR", min_value=0.0, step=0.5)
             w(k, "pen_chranena_rez", "Rezervace, Natura 2000", min_value=0.0, step=0.5)
-            w(k, "pen_chranena_chko", "CHKO a ostatní", min_value=0.0, step=0.1)
+            w(k, "pen_chranena_chko", "CHKO / přírodní park a ostatní", min_value=0.0, step=0.1)
             w(k, "pen_soubeh_koleje_zbytek", "Penalizace podél stávající koleje (podíl)", min_value=0.0,
               max_value=1.0, step=0.05)
 
@@ -747,17 +749,22 @@ if karta == KARTY[0]:
     # Rychlý start pro prázdný projekt
     if not P.body:
         with st.container(border=True):
-            q1, q2, q3 = st.columns([3, 1.4, 1.6])
-            q1.markdown("👋 **Začněte klikáním do mapy**, nebo vyzkoušejte hotovou ukázku jedním klikem:")
+            q1, q2, q3, q4 = st.columns([2.4, 1.2, 1.4, 1.5])
+            q1.markdown("👋 **Začněte klikáním do mapy** (ČR i sousední země), nebo načtěte ukázku:")
             demo_f = PROJECTS_DIR / "demo.yaml"
             jizni_f = PROJECTS_DIR / "priklad_jizni_cechy.yaml"
-            if q2.button("⚡ Načíst rychlé Demo", width="stretch", disabled=not demo_f.exists(),
+            drazd_f = PROJECTS_DIR / "priklad_praha_drazdany.yaml"
+            if q2.button("⚡ Rychlé Demo", width="stretch", disabled=not demo_f.exists(),
                          help="Syntetický terén bez stahování dat – hotovo za pár sekund"):
                 _set_project(Project.load(demo_f))
                 st.rerun()
-            if q3.button("🇨🇿 Příklad Jižní Čechy", width="stretch", disabled=not jizni_f.exists(),
+            if q3.button("🇨🇿 Jižní Čechy", width="stretch", disabled=not jizni_f.exists(),
                          help="Reálná trasa České Budějovice – Třeboň – J. Hradec – Jihlava"):
                 _set_project(Project.load(jizni_f))
+                st.rerun()
+            if q4.button("🇪🇺 Praha – Drážďany", width="stretch", disabled=not drazd_f.exists(),
+                         help="Přeshraniční VRT Praha – Ústí n. L. – Drážďany (ČR / Německo)"):
+                _set_project(Project.load(drazd_f))
                 st.rerun()
 
     left, right = st.columns([3, 2], gap="medium")
@@ -785,13 +792,31 @@ if karta == KARTY[0]:
                          help="Přiblíží mapu na zadané body trasy"):
                 _vycentruj_mapu(P.body)
                 st.rerun()
+
+        # Rychlé přiblížení mapy na ČR nebo některou ze sousedních zemí
+        z_cols = st.columns(len(PODPOROVANE_ZEME) + 1)
+        if z_cols[0].button("🇪🇺 Region", width="stretch", help="Celý pohled ČR + sousední země"):
+            ss.mapa_center = list(VYCHOZI_POHLED_MAPY[0])
+            ss.mapa_zoom = VYCHOZI_POHLED_MAPY[1]
+            ss.mapa_bounds = None
+            ss.mapa_ver += 1
+            st.rerun()
+        for col_z, (kod_z, info_z) in zip(z_cols[1:], PODPOROVANE_ZEME.items()):
+            if col_z.button(f"{info_z['vlajka']} {kod_z.upper()}", width="stretch",
+                            help=f"Přiblížit mapu na {info_z['nazev']}"):
+                ss.mapa_center = list(info_z["center"])
+                ss.mapa_zoom = info_z["zoom"]
+                ss.mapa_bounds = None
+                ss.mapa_ver += 1
+                st.rerun()
+
         if ss.presun and ss.vybrany is not None and ss.vybrany < len(P.body):
             st.info(f"📍 Klikněte do mapy na nové místo pro bod **{P.body[ss.vybrany].nazev}**.")
         elif ss.rezim.startswith("✋"):
             st.caption("Klikněte na značku bodu v mapě – vpravo upravíte název, typ, podzemní hloubku či limit rychlosti.")
         else:
             st.caption("Každý klik do mapy přidá bod (přiblížení mapy zůstane zachováno). Program bod sám zařadí "
-                       "do pořadí a pojmenuje podle nejbližší obce.")
+                       "do pořadí a pojmenuje podle nejbližší obce (funguje v ČR i sousedních zemích).")
 
         # Podkladová mapa se nepřemontuje při každém kliku – dynamické prvky jsou v feature_group_to_add,
         # takže zoom a posun mapy zůstávají zachovány.
@@ -811,8 +836,8 @@ if karta == KARTY[0]:
         if R is not None and R.project.body == P.body:
             from planovac.geo import xy_array_to_latlon
 
-            folium.PolyLine(xy_array_to_latlon(R.osa.xy[::5]), color="#c0392b", weight=4,
-                            tooltip="navržená trať").add_to(fg)
+            folium.PolyLine(xy_array_to_latlon(R.osa.xy[::5], crs=getattr(R.grid, "crs", CRS_METRIC)),
+                            color="#c0392b", weight=4, tooltip="navržená trať").add_to(fg)
         for i, b in enumerate(P.body, 1):
             vybran = ss.vybrany == i - 1
             okraj = "#e74c3c" if vybran else "#fff"
@@ -987,20 +1012,31 @@ if karta == KARTY[0]:
                     st.rerun()
 
         with st.container(border=True):
-            st.markdown("🔎 **Hledat místo podle názvu**")
-            c1, c2 = st.columns([3, 1])
-            dotaz = c1.text_input("Hledat", placeholder="např. Jihlava, hlavní nádraží", label_visibility="collapsed")
+            st.markdown("🔎 **Hledat místo podle názvu** (ČR, SK, AT, DE, PL)")
+            stat_moznosti = ["vse"] + list(PODPOROVANE_ZEME)
+            stat_popis = {"vse": "🇪🇺 Vše (ČR + sousední)",
+                          **{k: f"{v['vlajka']} {v['nazev']}" for k, v in PODPOROVANE_ZEME.items()}}
+            c0, c1, c2 = st.columns([1.4, 2.2, 0.9])
+            stat_filtr = c0.selectbox("Země", stat_moznosti, format_func=stat_popis.get,
+                                      label_visibility="collapsed", key="hledat_stat")
+            dotaz = c1.text_input("Hledat", placeholder="např. Vídeň, Drážďany, Bratislava, Krakov…",
+                                  label_visibility="collapsed")
             if c2.button("Hledat", width="stretch") and dotaz:
                 try:
                     from planovac.osm import geocode
 
-                    ss.hledani = geocode(dotaz)
+                    cc = None if stat_filtr == "vse" else stat_filtr
+                    ss.hledani = geocode(dotaz, countrycodes=cc)
                     if not ss.hledani:
                         st.warning("Nic nenalezeno.")
                 except Exception as e:
                     st.error(f"Vyhledávání selhalo: {e}")
             if ss.hledani:
-                vysl = st.selectbox("Výsledky", ss.hledani, format_func=lambda d: d["nazev"][:90])
+                def _fmt_vysl(d: dict) -> str:
+                    fl = PODPOROVANE_ZEME.get(d.get("stat", ""), {}).get("vlajka", "📍")
+                    return f"{fl} {d['nazev'][:90]}"
+
+                vysl = st.selectbox("Výsledky", ss.hledani, format_func=_fmt_vysl)
                 c1, c2, c3 = st.columns(3)
                 for col, typ, popis in ((c1, TYP_STANICE, "🚉 Stanice"), (c2, TYP_ZASTAVKA, "🚏 Zastávka"),
                                         (c3, TYP_PRUJEZD, "🔶 Průjezdní")):
@@ -1114,7 +1150,8 @@ if karta == KARTY[0]:
             zmen_body([])
 
         if len(P.body) >= 2:
-            xy = [to_xy(b.lon, b.lat) for b in P.body]
+            crs_b = crs_pro_body([b.lon for b in P.body], [b.lat for b in P.body])
+            xy = [to_xy(b.lon, b.lat, crs=crs_b) for b in P.body]
             d = [float(np.hypot(b[0] - a[0], b[1] - a[1])) / 1000 for a, b in zip(xy[:-1], xy[1:])]
             n_podz = sum(b.je_podzemni for b in P.body)
             n_vyv = sum(b.je_vyvysena for b in P.body)
@@ -1127,7 +1164,7 @@ if karta == KARTY[0]:
                     f"(max. délka trati ≈ {sum(d) * (1 + P.navrh.max_prodlouzeni_pct / 100):.1f} km). "
                     f"Stanic: {sum(b.typ == TYP_STANICE for b in P.body)}, zastávek: "
                     f"{sum(b.je_zastavka for b in P.body)}, průjezdních bodů: "
-                    f"{sum(b.typ == TYP_PRUJEZD for b in P.body)}{extra_st}.")
+                    f"{sum(b.typ == TYP_PRUJEZD for b in P.body)}{extra_st} · {crs_popis(crs_b)}.")
         for ch in P.validate():
             st.warning(ch)
 
@@ -1217,6 +1254,7 @@ if karta == KARTY[1]:
             diagnostika.zapis_vyjimku("mapa výsledku")
             st.error(f"Mapu se nepodařilo vykreslit: {e_mapa}")
         st.caption(f"Výpočet trval {R.trvani_s:.1f} s · rastr {R.grid.ncols} × {R.grid.nrows} buněk po {R.grid.res:.0f} m "
+                   f"· {crs_popis(getattr(R.grid, 'crs', CRS_METRIC))} "
                    "· v mapě lze přepínat podklady i vrstvy (vpravo nahoře), včetně nákladové mapy.")
 
 if karta == KARTY[2]:

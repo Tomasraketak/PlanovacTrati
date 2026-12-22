@@ -23,13 +23,15 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+import re
+
 import numpy as np
 import requests
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import linemerge, polygonize, unary_union
 
 from .dem import USER_AGENT
-from .geo import to_lonlat, to_xy
+from .geo import CRS_METRIC, STATY_KODY, to_lonlat, to_xy
 from . import zdroje
 from .paths import cache_dir
 
@@ -59,7 +61,7 @@ class OverpassError(RuntimeError):
 
 @dataclass
 class OsmData:
-    """Vektorová data v metrických souřadnicích (UTM 33N)."""
+    """Vektorová data v metrických souřadnicích (zvolená UTM zóna)."""
 
     zastavba: list[Polygon] = field(default_factory=list)
     obce: list[tuple[str, str, Point]] = field(default_factory=list)   # (název, typ, bod)
@@ -72,6 +74,7 @@ class OsmData:
     budovy_kompletni: bool = False          # True = budovy staženy pro celou oblast
     zdroje: dict[str, str] = field(default_factory=dict)   # vrstva → odkud data pocházejí
     varovani: list[str] = field(default_factory=list)
+    crs: str = CRS_METRIC
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -256,18 +259,18 @@ def _bbox_str(bbox) -> str:
 
 # ---------------------------------------------------------------- geometrie
 
-def _line_xy(geom: list[dict]) -> np.ndarray:
+def _line_xy(geom: list[dict], crs: str = CRS_METRIC) -> np.ndarray:
     lon = np.array([g["lon"] for g in geom])
     lat = np.array([g["lat"] for g in geom])
-    x, y = to_xy(lon, lat)
+    x, y = to_xy(lon, lat, crs=crs)
     return np.column_stack([x, y])
 
 
-def _way_polygon(el) -> Polygon | None:
+def _way_polygon(el, crs: str = CRS_METRIC) -> Polygon | None:
     g = el.get("geometry")
     if not g or len(g) < 4:
         return None
-    xy = _line_xy(g)
+    xy = _line_xy(g, crs)
     try:
         p = Polygon(xy)
         if not p.is_valid:
@@ -277,7 +280,7 @@ def _way_polygon(el) -> Polygon | None:
         return None
 
 
-def _relation_polygons(el) -> list[Polygon]:
+def _relation_polygons(el, crs: str = CRS_METRIC) -> list[Polygon]:
     outer, inner = [], []
     for m in el.get("members", []):
         if m.get("type") != "way" or not m.get("geometry"):
@@ -285,7 +288,7 @@ def _relation_polygons(el) -> list[Polygon]:
         g = [p for p in m["geometry"] if p]
         if len(g) < 2:
             continue
-        ls = LineString(_line_xy(g))
+        ls = LineString(_line_xy(g, crs))
         (inner if m.get("role") == "inner" else outer).append(ls)
     if not outer:
         return []
@@ -302,39 +305,57 @@ def _relation_polygons(el) -> list[Polygon]:
     return list(getattr(shape, "geoms", [shape]))
 
 
-def _polygons(data) -> list[tuple[dict, Polygon]]:
+def _polygons(data, crs: str = CRS_METRIC) -> list[tuple[dict, Polygon]]:
     out = []
     for el in data.get("elements", []):
         if el["type"] == "way":
-            p = _way_polygon(el)
+            p = _way_polygon(el, crs)
             if p is not None:
                 out.append((el.get("tags", {}), p))
         elif el["type"] == "relation":
-            for p in _relation_polygons(el):
+            for p in _relation_polygons(el, crs):
                 out.append((el.get("tags", {}), p))
     return out
 
 
-def _lines(data) -> list[tuple[dict, LineString]]:
+def _lines(data, crs: str = CRS_METRIC) -> list[tuple[dict, LineString]]:
     out = []
     for el in data.get("elements", []):
         if el["type"] == "way" and el.get("geometry") and len(el["geometry"]) >= 2:
-            out.append((el.get("tags", {}), LineString(_line_xy(el["geometry"]))))
+            out.append((el.get("tags", {}), LineString(_line_xy(el["geometry"], crs))))
     return out
 
 
+_RE_PRISNA_OCHRANA = re.compile(
+    r"(nationalpark|park narodowy|národný park|národní park|národní přírodní rezervace|národná prírodná rezervácia)"
+)
+_RE_REZERVACE = re.compile(
+    r"(natura\s*2000|naturschutzgebiet|rezerwat|vogelschutz|europaschutz|special protection|"
+    r"special area of conservation|\b(?:ffh|chvú|úev|nsg)\b)"
+)
+
+
 def _protect_level(tags: dict) -> int:
-    """1 = nejpřísnější (NP, NPR), 2 = rezervace / Natura, 3 = CHKO a ostatní."""
-    pc = str(tags.get("protect_class", ""))
-    btype = tags.get("boundary", "")
-    if btype == "national_park" or pc in ("1", "1a", "1b", "2"):
+    """1 = nejpřísnější (NP, NPR), 2 = rezervace / přírodní památka / Natura 2000, 3 = CHKO / přírodní park / ostatní.
+
+    Respektuje značení OSM v ČR i sousedních zemích (DE: Nationalpark / NSG / FFH / LSG / Naturpark,
+    AT: Nationalpark / NSG / Europaschutzgebiet / LSG, PL: Park Narodowy / Rezerwat / Natura 2000 / Park Krajobrazowy,
+    SK: Národný park / NPR / PR / CHVÚ / ÚEV / CHKO).
+    """
+    pc = str(tags.get("protect_class", "")).strip().lower()
+    btype = str(tags.get("boundary", "")).strip().lower()
+    popis = " ".join(
+        str(tags.get(k, "") or "") for k in ("protection_title", "designation", "name", "official_name")
+    ).lower()
+    if btype == "national_park" or pc in ("1", "1a", "1b", "2") or _RE_PRISNA_OCHRANA.search(popis):
         return 1
-    if tags.get("leisure") == "nature_reserve" or pc in ("4", "97"):
+    if tags.get("leisure") == "nature_reserve" or pc in ("3", "4", "97", "98") or _RE_REZERVACE.search(popis):
         return 2
     return 3
 
 
-def _csv_points(txt: str) -> np.ndarray:
+def _csv_points_lonlat(txt: str) -> np.ndarray:
+    """Overpass CSV (``lat\\tlon``) -> pole Nx2 ``(lon, lat)`` ve WGS84."""
     try:
         arr = np.loadtxt(io.StringIO(txt), delimiter="\t", ndmin=2)
     except ValueError:
@@ -349,16 +370,22 @@ def _csv_points(txt: str) -> np.ndarray:
         arr = np.array(rows).reshape(-1, 2)
     if arr.size == 0:
         return np.zeros((0, 2))
-    x, y = to_xy(arr[:, 1], arr[:, 0])
-    return np.column_stack([x, y])
+    return np.column_stack([arr[:, 1], arr[:, 0]])
 
+
+def _csv_points(txt: str, crs: str = CRS_METRIC) -> np.ndarray:
+    ll = _csv_points_lonlat(txt)
+    if len(ll) == 0:
+        return np.zeros((0, 2))
+    x, y = to_xy(ll[:, 0], ll[:, 1], crs=crs)
+    return np.column_stack([x, y])
 
 
 # ------------------------------------------------------------- záložní zdroj (Overture Maps)
 
-def _xy_geom(g):
+def _xy_geom(g, crs: str = CRS_METRIC):
     import shapely
-    return shapely.transform(g, lambda c: np.column_stack(to_xy(c[:, 0], c[:, 1])))
+    return shapely.transform(g, lambda c: np.column_stack(to_xy(c[:, 0], c[:, 1], crs=crs)))
 
 
 def _nazev(r: dict) -> str:
@@ -388,48 +415,48 @@ def _ov_geometrie(theme: str, typ: str, bbox, sloupce: list[str], progress):
     return out
 
 
-def _ov_zastavba(osm: OsmData, bbox, progress):
+def _ov_zastavba(osm: OsmData, bbox, progress, crs: str = CRS_METRIC):
     cil = {"residential", "industrial", "commercial", "retail", "garages", "farmyard", "developed"}
     for r, g in _ov_geometrie("base", "land_use", bbox, ["class", "subtype"], progress):
         if (r.get("class") in cil) or (r.get("subtype") == "developed" and r.get("class") in (None, "")):
-            osm.zastavba += [p for p in map(_xy_geom, _polys(g))]
+            osm.zastavba += [_xy_geom(p, crs) for p in _polys(g)]
 
 
-def _ov_obce(osm: OsmData, bbox, progress):
+def _ov_obce(osm: OsmData, bbox, progress, crs: str = CRS_METRIC):
     for r, g in _ov_geometrie("divisions", "division", bbox, ["class", "subtype", "names"], progress):
         if g.geom_type == "Point" and r.get("class") in ("city", "town", "village", "hamlet"):
-            x, y = to_xy(g.x, g.y)
+            x, y = to_xy(g.x, g.y, crs=crs)
             osm.obce.append((_nazev(r), r["class"], Point(x, y)))
 
 
-def _ov_voda(osm: OsmData, bbox, progress):
+def _ov_voda(osm: OsmData, bbox, progress, crs: str = CRS_METRIC):
     for r, g in _ov_geometrie("base", "water", bbox, ["class", "subtype", "names"], progress):
         if g.geom_type in ("LineString", "MultiLineString"):
             if r.get("class") not in ("river", "canal", None):      # potoky a příkopy ne – stejně jako u dat z Overpassu
                 continue
             for ls in getattr(g, "geoms", [g]):
-                osm.reky.append((_nazev(r), _xy_geom(ls)))
+                osm.reky.append((_nazev(r), _xy_geom(ls, crs)))
         else:
-            osm.voda_plochy += [p for p in map(_xy_geom, _polys(g)) if p.area > 2000]
+            osm.voda_plochy += [p for p in (_xy_geom(q, crs) for q in _polys(g)) if p.area > 2000]
 
 
-def _ov_doprava(osm: OsmData, bbox, progress):
+def _ov_doprava(osm: OsmData, bbox, progress, crs: str = CRS_METRIC):
     for r, g in _ov_geometrie("transportation", "segment", bbox, ["class", "subtype", "names"], progress):
         for ls in getattr(g, "geoms", [g]):
             if ls.geom_type != "LineString":
                 continue
             if r.get("subtype") == "rail":
-                if r.get("class") in ("standard_gauge", "rail", None, ""):
-                    osm.zeleznice.append(_xy_geom(ls))
+                if r.get("class") in ("standard_gauge", "broad_gauge", "rail", None, ""):
+                    osm.zeleznice.append(_xy_geom(ls, crs))
             elif r.get("subtype") == "road" and r.get("class") in ("motorway", "trunk", "primary", "secondary"):
-                osm.silnice.append((r["class"], _nazev(r), _xy_geom(ls)))
+                osm.silnice.append((r["class"], _nazev(r), _xy_geom(ls, crs)))
 
 
-def _ov_budovy(bbox, progress) -> np.ndarray:
+def _ov_budovy(bbox, progress, crs: str = CRS_METRIC) -> np.ndarray:
     ll = zdroje.budovy_stredy(bbox, progress)
     if len(ll) == 0:
         return np.zeros((0, 2))
-    x, y = to_xy(ll[:, 0], ll[:, 1])
+    x, y = to_xy(ll[:, 0], ll[:, 1], crs=crs)
     return np.column_stack([x, y])
 
 
@@ -457,13 +484,13 @@ def _vrstvy_prvku(el: dict) -> set[str]:
     if lu in ("residential", "industrial", "commercial", "retail") or (typ == "way" and lu in ("garages", "farmyard")):
         out.add("zástavba")
     if tg.get("natural") == "water" or (typ == "way" and (lu == "reservoir"
-                                                         or tg.get("waterway") in ("river", "canal"))):
+                                                         or tg.get("waterway") in ("river", "canal"))) \
+            or tg.get("waterway") == "riverbank":
         out.add("vodstvo")
     if typ == "way" and (tg.get("highway") in ("motorway", "trunk", "primary", "secondary")
                          or (tg.get("railway") == "rail" and "service" not in tg)):
         out.add("doprava")
-    if tg.get("boundary") == "protected_area" or tg.get("leisure") == "nature_reserve" or (
-            typ == "relation" and tg.get("boundary") == "national_park"):
+    if tg.get("boundary") in ("protected_area", "national_park") or tg.get("leisure") == "nature_reserve":
         out.add("chráněná území")
     return out
 
@@ -485,19 +512,19 @@ def _stahni_spolecne(tb, vrstvy: list[tuple[str, str, str]], progress, label: st
 
 
 def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progress | None = None,
-               oblast=None) -> OsmData:
-    """Stáhne všechny vrstvy pro obdélník ``bbox`` = (west, south, east, north).
+               oblast=None, crs: str = CRS_METRIC) -> OsmData:
+    """Stáhne všechny vrstvy pro obdélník ``bbox`` = (west, south, east, north) a převede do ``crs``.
 
     ``oblast`` (polygon v lon/lat) – stahují se jen dlaždice, do kterých zasahuje (kam trasa vůbec smí vést).
 
-    Vrstvy se stahují po pevných dlaždicích (``DLAZDICE_DEG``), takže jakákoli oblast, která už byla
-    stažena (i v jiném projektu nebo před aktualizací), se bere z cache na disku.
+    Vrstvy se stahují po pevných dlaždicích (``DLAZDICE_DEG``) ve WGS84, takže jakákoli oblast, která už byla
+    stažena (i v jiném projektu, jiném CRS nebo před aktualizací), se bere z cache na disku.
     """
     import math
 
     bbox = (math.floor(bbox[0] * 10) / 10, math.floor(bbox[1] * 10) / 10,
             math.ceil(bbox[2] * 10) / 10, math.ceil(bbox[3] * 10) / 10)
-    osm = OsmData()
+    osm = OsmData(crs=crs)
 
     tiles = dlazdice_oblasti(bbox, oblast)
 
@@ -553,9 +580,9 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
                         pass
                 if self.lze_ov:
                     try:
-                        tmp = OsmData()
+                        tmp = OsmData(crs=crs)
                         with zdroje.jen_z_cache():
-                            self.zalozni(tmp, tb, progress)
+                            self.zalozni(tmp, tb, progress, crs)
                         self.pripoj_ov(tmp)
                         continue
                     except Exception:              # noqa: BLE001 – není v cache
@@ -592,8 +619,8 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
                 selhalo = []
                 for it in zbyva:
                     try:
-                        tmp = OsmData()
-                        self.zalozni(tmp, it[1], progress)
+                        tmp = OsmData(crs=crs)
+                        self.zalozni(tmp, it[1], progress, crs)
                         self.pripoj_ov(tmp)
                     except Exception as e:         # noqa: BLE001 – chybu zdroje vždy převést na varování
                         self.chyby.append(str(e))
@@ -616,7 +643,7 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
                                     "Overture Maps.")
 
     def zastavba(data):
-        osm.zastavba += [p for _, p in _polygons(data)]
+        osm.zastavba += [p for _, p in _polygons(data, crs)]
 
     def obce(data):
         els = data.get("elements", [])
@@ -624,34 +651,37 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
             return
         lons = np.array([el["lon"] for el in els], dtype=float)
         lats = np.array([el["lat"] for el in els], dtype=float)
-        xs, ys = to_xy(lons, lats)
+        xs, ys = to_xy(lons, lats, crs=crs)
         for el, x, y in zip(els, xs, ys):
             tags = el.get("tags", {})
-            osm.obce.append((tags.get("name", ""), tags.get("place", ""), Point(float(x), float(y))))
+            nazev = tags.get("name") or tags.get("name:cs") or ""
+            osm.obce.append((nazev, tags.get("place", ""), Point(float(x), float(y))))
 
     def voda(data):
         for el in data.get("elements", []):
             tags = el.get("tags", {})
-            if el["type"] == "way" and tags.get("waterway"):
+            ww = tags.get("waterway", "")
+            if el["type"] == "way" and ww in ("river", "canal"):
                 if el.get("geometry") and len(el["geometry"]) >= 2:
-                    osm.reky.append((tags.get("name", ""), LineString(_line_xy(el["geometry"]))))
+                    osm.reky.append((tags.get("name", ""), LineString(_line_xy(el["geometry"], crs))))
             elif el["type"] == "way":
-                p = _way_polygon(el)
+                p = _way_polygon(el, crs)
                 if p is not None and p.area > 2000:
                     osm.voda_plochy.append(p)
             else:
-                osm.voda_plochy += [p for p in _relation_polygons(el) if p.area > 2000]
+                osm.voda_plochy += [p for p in _relation_polygons(el, crs) if p.area > 2000]
 
     def doprava(data):
-        for tags, ls in _lines(data):
+        for tags, ls in _lines(data, crs):
             if tags.get("railway") == "rail":
                 osm.zeleznice.append(ls)
             else:
-                osm.silnice.append((tags.get("highway", ""), tags.get("ref", tags.get("name", "")), ls))
+                osm.silnice.append((tags.get("highway", ""), tags.get("ref") or tags.get("name") or "", ls))
 
     def chranena_uzemi(data):
-        for tags, p in _polygons(data):
-            osm.chranena.append((tags.get("name", "chráněné území"), _protect_level(tags), p))
+        for tags, p in _polygons(data, crs):
+            nazev = tags.get("name:cs") or tags.get("name") or tags.get("official_name") or "chráněné území"
+            osm.chranena.append((nazev, _protect_level(tags), p))
 
     vrstvy = [
         Vrstva("zástavba", lambda b: (
@@ -663,7 +693,8 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
                dotaz=lambda b: f'[out:json][timeout:120];node["place"~"^(city|town|village|hamlet)$"]{b};out qt;'),
         Vrstva("vodstvo", lambda b: (
             f'way["natural"="water"]{b};relation["natural"="water"]{b};'
-            f'way["landuse"="reservoir"]{b};way["waterway"~"^(river|canal)$"]{b};'), voda, _ov_voda,
+            f'way["landuse"="reservoir"]{b};way["waterway"="riverbank"]{b};relation["waterway"="riverbank"]{b};'
+            f'way["waterway"~"^(river|canal)$"]{b};'), voda, _ov_voda,
             ("base", "water", ["class", "subtype", "names"])),
         Vrstva("doprava", lambda b: (
             f'way["highway"~"^(motorway|trunk|primary|secondary)$"]{b};way["railway"="rail"]["service"!~"."]{b};'),
@@ -671,7 +702,8 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
     ]
     if chranena:
         vrstvy.append(Vrstva("chráněná území", lambda b: (
-            f'relation["boundary"~"^(protected_area|national_park)$"]{b};way["boundary"="protected_area"]{b};'
+            f'relation["boundary"~"^(protected_area|national_park)$"]{b};'
+            f'way["boundary"~"^(protected_area|national_park)$"]{b};'
             f'relation["leisure"="nature_reserve"]{b};way["leisure"="nature_reserve"]{b};'), chranena_uzemi))
 
     # 1) vše, co už je na disku
@@ -701,41 +733,54 @@ def fetch_area(bbox, budovy: bool = True, chranena: bool = True, progress: Progr
         v.dokonci()
     if budovy:
         try:
-            osm.budovy = fetch_buildings_bbox(bbox, progress)
+            osm.budovy = fetch_buildings_bbox(bbox, progress, crs=crs)
             osm.budovy_kompletni = True
         except OverpassError as e:
             osm.varovani.append(f"{e}. Budovy v oblasti nebyly staženy (použije se jen zástavba).")
     return osm
 
 
-def _budovy_dlazdice(q: str, tb, progress, label: str) -> np.ndarray:
-    """Středy budov v dlaždici: cache Overpassu → cache Overture → Overpass → Overture."""
+def _budovy_dlazdice_lonlat(q: str, tb, progress, label: str) -> np.ndarray:
+    """Středy budov v dlaždici jako WGS84 ``(lon, lat)``: cache Overpassu → cache Overture → Overpass → Overture."""
     if overpass_povolen():
         try:
-            return _csv_points(overpass(q, fmt="csv", jen_cache=True))
+            return _csv_points_lonlat(overpass(q, fmt="csv", jen_cache=True))
         except OverpassError:
             pass
     if zalozni_povolen():
         try:
             with zdroje.jen_z_cache():
-                return _ov_budovy(tb, progress)
+                return zdroje.budovy_stredy(tb, progress)
         except Exception:                  # noqa: BLE001 – není v cache
             pass
     chyba = None
     if overpass_povolen():
         try:
-            return _csv_points(overpass(q, fmt="csv", progress=progress, label=label))
+            return _csv_points_lonlat(overpass(q, fmt="csv", progress=progress, label=label))
         except OverpassError as e:
             chyba = e
     if zalozni_povolen():
         try:
-            return _ov_budovy(tb, progress)
+            return zdroje.budovy_stredy(tb, progress)
         except Exception as e2:            # noqa: BLE001
             chyba = chyba or e2
     raise OverpassError(str(chyba))
 
 
-def fetch_buildings_bbox(bbox, progress: Progress | None = None, tile_deg: float = 0.3) -> np.ndarray:
+def _budovy_dlazdice(q: str, tb, progress, label: str, crs: str = CRS_METRIC) -> np.ndarray:
+    """Středy budov v dlaždici v metrickém CRS: cache Overpassu → cache Overture → Overpass → Overture."""
+    ll = _budovy_dlazdice_lonlat(q, tb, progress, label)
+    if len(ll) == 0:
+        return np.zeros((0, 2))
+    x, y = to_xy(ll[:, 0], ll[:, 1], crs=crs)
+    return np.column_stack([x, y])
+
+
+_VYCHOZI_BUDOVY_DLAZDICE = _budovy_dlazdice
+
+
+def fetch_buildings_bbox(bbox, progress: Progress | None = None, tile_deg: float = 0.3,
+                         crs: str = CRS_METRIC) -> np.ndarray:
     """Středy budov v obdélníku, stahováno po dlaždicích (souběžně až 3 vlákna)."""
     west, south, east, north = bbox
     lons = np.arange(np.floor(west / tile_deg) * tile_deg, east, tile_deg)
@@ -749,11 +794,18 @@ def fetch_buildings_bbox(bbox, progress: Progress | None = None, tile_deg: float
             tb = (round(lo, 4), round(la, 4), round(lo + tile_deg, 4), round(la + tile_deg, 4))
             q = f'[out:csv(::lat,::lon;false)][timeout:180];way["building"]{_bbox_str(tb)};out center qt;'
             ukoly.append((q, tb, f"budovy {i}/{n}"))
+
+    def _stahni(it):
+        q, tb, lab = it
+        if _budovy_dlazdice is _VYCHOZI_BUDOVY_DLAZDICE:
+            return _budovy_dlazdice(q, tb, progress, lab, crs=crs)
+        return _budovy_dlazdice(q, tb, progress, lab)
+
     if len(ukoly) > 1:
         with ThreadPoolExecutor(max_workers=min(3, len(ukoly))) as ex:
-            parts = list(ex.map(lambda it: _budovy_dlazdice(it[0], it[1], progress, it[2]), ukoly))
+            parts = list(ex.map(_stahni, ukoly))
     else:
-        parts = [_budovy_dlazdice(q, tb, progress, lab) for q, tb, lab in ukoly]
+        parts = [_stahni(it) for it in ukoly]
     pts = np.vstack(parts) if parts else np.zeros((0, 2))
     return pts
 
@@ -765,35 +817,42 @@ def _bud_dotaz(tb) -> str:
     return f'[out:csv(::lat,::lon;false)][timeout:180];way["building"]{_bbox_str(tb)};out center qt;'
 
 
-def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: Progress | None = None) -> np.ndarray:
-    """Středy budov uvnitř polygonu koridoru (lon, lat).
+def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: Progress | None = None,
+                             crs: str = CRS_METRIC) -> np.ndarray:
+    """Středy budov uvnitř polygonu koridoru (lon, lat), vrácené v metrickém ``crs``.
 
     Budovy se stahují po pevných dlaždicích ``BUDOVY_DEG`` (souběžně po dávkách); stažené dlaždice a budovy
-    se atomicky ukládají do ``data/cache/osm/budovy_store.npz``. Při posunu trasy se stahují jen dlaždice,
-    které ještě nikdy staženy nebyly – ne úzké pruhy podél nového koridoru.
+    se atomicky ukládají ve WGS84 (``lonlat``) do ``data/cache/osm/budovy_store.npz``, takže jedna cache
+    funguje pro všechny UTM zóny a země. Starší soubory s klíčem ``body`` (UTM 33N) se při načtení převedou.
     """
     import shapely
     from shapely.geometry import Polygon, box
 
     lon = np.array([p[0] for p in poly_lonlat])
     lat = np.array([p[1] for p in poly_lonlat])
-    x, y = to_xy(lon, lat)
+    x, y = to_xy(lon, lat, crs=crs)
     poly = Polygon(np.column_stack([x, y])).buffer(0)
     poly_ll = Polygon(np.column_stack([lon, lat])).buffer(0)
     store = cache_dir("osm") / "budovy_store.npz"
-    body = np.zeros((0, 2))
+    lonlat = np.zeros((0, 2))
     hotove: set[str] = set()
-    pokryto = None                      # starší formát úložiště: pokryté území (polygon v metrech)
+    pokryto = None                      # starší formát úložiště: pokryté území (polygon v UTM 33N)
     if store.exists():
         try:
             with np.load(store, allow_pickle=False) as d:
-                body = np.array(d["body"])
+                if "lonlat" in d:
+                    lonlat = np.array(d["lonlat"], dtype=np.float64).reshape(-1, 2)
+                elif "body" in d:       # přechod ze starého formátu (UTM 33N -> WGS84)
+                    stare = np.array(d["body"], dtype=np.float64).reshape(-1, 2)
+                    if len(stare):
+                        slo, sla = to_lonlat(stare[:, 0], stare[:, 1], crs=CRS_METRIC)
+                        lonlat = np.column_stack([slo, sla])
                 if "dlazdice" in d:
                     hotove = set(str(k) for k in d["dlazdice"])
                 if "pokryto" in d:
                     pokryto = shapely.from_wkb(bytes(d["pokryto"]))
         except Exception:
-            body, hotove, pokryto = np.zeros((0, 2)), set(), None
+            lonlat, hotove, pokryto = np.zeros((0, 2)), set(), None
 
     def klic(tb):
         return f"{tb[0]:.3f},{tb[1]:.3f}"
@@ -803,18 +862,19 @@ def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: P
     for tb in tiles:
         if klic(tb) in hotove:
             continue
-        if pokryto is not None:         # dlaždice celá v dříve staženém území → hotová (přechod ze starého formátu)
-            cx, cy = to_xy(np.array([tb[0], tb[2], tb[2], tb[0]]), np.array([tb[1], tb[1], tb[3], tb[3]]))
+        if pokryto is not None:         # dlaždice celá v dříve staženém území (UTM 33N) → hotová
+            cx, cy = to_xy(np.array([tb[0], tb[2], tb[2], tb[0]]),
+                           np.array([tb[1], tb[1], tb[3], tb[3]]), crs=CRS_METRIC)
             if pokryto.buffer(1).contains(Polygon(np.column_stack([cx, cy]))):
                 hotove.add(klic(tb))
                 continue
         chybi.append(tb)
 
-    def uloz(b):
+    def uloz(ll_arr):
         # rychlý nekomprimovaný npz + atomický přesun (přerušení procesu nepoškodí cache)
         tmp = store.with_name(f"budovy_store.{os.getpid()}.{threading.get_ident()}.tmp.npz")
         try:
-            np.savez(tmp, body=b, dlazdice=np.array(sorted(hotove)),
+            np.savez(tmp, lonlat=ll_arr, dlazdice=np.array(sorted(hotove)),
                      **({"pokryto": np.frombuffer(shapely.to_wkb(pokryto), dtype=np.uint8)}
                         if pokryto is not None else {}))
             os.replace(tmp, store)
@@ -834,8 +894,17 @@ def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: P
 
     def stahni_dlazdici(args):
         idx_i, tb = args
+        lab = f"budovy v koridoru {idx_i + 1}/{n_chybi}"
         try:
-            pts = _budovy_dlazdice(_bud_dotaz(tb), tb, progress, f"budovy v koridoru {idx_i + 1}/{n_chybi}")
+            if _budovy_dlazdice is _VYCHOZI_BUDOVY_DLAZDICE:
+                pts = _budovy_dlazdice_lonlat(_bud_dotaz(tb), tb, progress, lab)
+            else:
+                xy = _budovy_dlazdice(_bud_dotaz(tb), tb, progress, lab)
+                if len(xy):
+                    lo_b, la_b = to_lonlat(xy[:, 0], xy[:, 1], crs=crs)
+                    pts = np.column_stack([lo_b, la_b])
+                else:
+                    pts = np.zeros((0, 2))
             return tb, pts, None
         except OverpassError as e:
             return tb, None, str(e)
@@ -866,31 +935,56 @@ def fetch_buildings_corridor(poly_lonlat: list[tuple[float, float]], progress: P
             hotove.add(klic(tb))
             pridano = True
         if nove_casti:
-            body = np.unique(np.vstack([body] + nove_casti).round(1), axis=0)
+            lonlat = np.unique(np.vstack([lonlat] + nove_casti).round(6), axis=0)
             nove_casti = []
         if pridano:
-            uloz(body)
+            uloz(lonlat)
     if selhalo and progress:
         progress(f"Část budov se nepodařilo stáhnout ({len(selhalo)}×), výpočet pokračuje s tím, co je k dispozici.")
-    if selhalo and n_chybi == len(selhalo) and len(body) == 0:
+    if selhalo and n_chybi == len(selhalo) and len(lonlat) == 0:
         raise OverpassError(selhalo[0])
-    if len(body) == 0:
-        return body
+    if len(lonlat) == 0:
+        return np.zeros((0, 2))
+    w, s_, e, n_ = poly_ll.bounds
+    v_bbox = (lonlat[:, 0] >= w) & (lonlat[:, 0] <= e) & (lonlat[:, 1] >= s_) & (lonlat[:, 1] <= n_)
+    vyber = lonlat[v_bbox]
+    if len(vyber) == 0:
+        return np.zeros((0, 2))
+    bx, by = to_xy(vyber[:, 0], vyber[:, 1], crs=crs)
+    body = np.column_stack([bx, by])
     uvnitr = shapely.contains_xy(poly, body[:, 0], body[:, 1])
     return body[uvnitr]
 
 
 # ------------------------------------------------------------------ Nominatim
 
-def geocode(text: str, limit: int = 6) -> list[dict]:
-    """Vyhledá místo podle názvu (Nominatim). Vrací [{'nazev', 'lat', 'lon'}]."""
-    r = _http_session().get(
-        "https://nominatim.openstreetmap.org/search",
-        params={"q": text, "format": "json", "limit": limit, "countrycodes": "cz,sk,at,de,pl", "accept-language": "cs"},
-        timeout=20,
-    )
+def geocode(text: str, limit: int = 6, countrycodes: str | None = None) -> list[dict]:
+    """Vyhledá místo podle názvu (Nominatim) v ČR a sousedních zemích (CZ, SK, AT, DE, PL).
+
+    ``countrycodes``: čárkou oddělené kódy států (výchozí ``cz,sk,at,de,pl``; prázdný řetězec = bez omezení).
+    Vrací ``[{'nazev', 'lat', 'lon', 'stat'}]``.
+    """
+    codes = ",".join(STATY_KODY) if countrycodes is None else countrycodes
+    params = {
+        "q": text,
+        "format": "json",
+        "limit": limit,
+        "accept-language": "cs,sk,de,pl,en",
+        "addressdetails": 1,
+    }
+    if codes:
+        params["countrycodes"] = codes
+    r = _http_session().get("https://nominatim.openstreetmap.org/search", params=params, timeout=20)
     r.raise_for_status()
-    return [{"nazev": d["display_name"], "lat": float(d["lat"]), "lon": float(d["lon"])} for d in r.json()]
+    return [
+        {
+            "nazev": d["display_name"],
+            "lat": float(d["lat"]),
+            "lon": float(d["lon"]),
+            "stat": str((d.get("address") or {}).get("country_code", "")).lower(),
+        }
+        for d in r.json()
+    ]
 
 
 def nejblizsi_obec(lat: float, lon: float) -> str:
@@ -906,13 +1000,14 @@ def nejblizsi_obec(lat: float, lon: float) -> str:
     try:
         r = _http_session().get(
             "https://nominatim.openstreetmap.org/reverse",
-            params={"lat": lat, "lon": lon, "format": "json", "zoom": 12, "accept-language": "cs"},
+            params={"lat": lat, "lon": lon, "format": "json", "zoom": 12, "accept-language": "cs,sk,de,pl,en"},
             timeout=8,
         )
         r.raise_for_status()
         a = r.json().get("address", {})
         nazev = (a.get("village") or a.get("town") or a.get("city") or a.get("hamlet")
-                 or a.get("municipality") or a.get("suburb") or "")
+                 or a.get("municipality") or a.get("suburb") or a.get("borough")
+                 or a.get("city_district") or a.get("quarter") or "")
     except Exception:
         return ""
     cache[k] = nazev

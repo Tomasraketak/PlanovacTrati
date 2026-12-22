@@ -317,6 +317,10 @@ VLAKY: dict[str, dict] = {
         hmotnost_t=385.0, vykon_kw=4000.0, max_tazna_sila_kn=210.0, max_rychlost_kmh=230.0,
         max_zrychleni_ms2=0.5, brzdne_zpomaleni_ms2=0.7, odpor_a_kn=3.5, odpor_b_kn=0.030, odpor_c_kn=0.00060,
         nedostatek_prevyseni_mm=270.0),
+    "Pendolino PKP (ED250, 7 vozů)": dict(
+        hmotnost_t=395.0, vykon_kw=5500.0, max_tazna_sila_kn=260.0, max_rychlost_kmh=250.0,
+        max_zrychleni_ms2=0.65, brzdne_zpomaleni_ms2=0.75, odpor_a_kn=3.6, odpor_b_kn=0.032, odpor_c_kn=0.00058,
+        nedostatek_prevyseni_mm=0.0),
     "ICE 3 (8 vozů)": dict(
         hmotnost_t=435.0, vykon_kw=8000.0, max_tazna_sila_kn=300.0, max_rychlost_kmh=320.0,
         max_zrychleni_ms2=0.6, brzdne_zpomaleni_ms2=0.7, odpor_a_kn=4.0, odpor_b_kn=0.035, odpor_c_kn=0.00050,
@@ -370,7 +374,7 @@ class Vypocet:
     chranena_uzemi: bool = True        # stahovat chráněná území
     zpresneni_osy: bool = True         # po vložení oblouků odtlačit osu od budov (lokální posun vrcholů)
     zdroj_dat: str = "auto"            # auto = Overpass → Overture Maps; overpass; overture
-    vlastni_dem: str = ""              # cesta k vlastnímu GeoTIFF (např. DMR 5G), jinak Copernicus
+    vlastni_dem: str = ""              # cesta k vlastnímu GeoTIFF (DMR 5G ČÚZK, DMR 5.0 SK, DGM DE, ALS AT, NMT PL)
     okraj_km: float = 5.0              # okraj oblasti kolem elipsy přípustných tras
     tolerance_zjednoduseni_m: float = 150.0  # tolerance Douglas–Peucker pro vrcholy oblouků
 

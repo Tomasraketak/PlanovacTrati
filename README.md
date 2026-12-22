@@ -14,16 +14,16 @@ Na ploše se vytvoří **zástupce „Plánovač tratí“ s ikonou vlaku**. Kdy
 
 ---
 
-Zadáte stanice, zastávky a průjezdní body (klikáním do mapy – kdekoli), návrhovou rychlost, maximální sklon,
+Zadáte stanice, zastávky a průjezdní body (klikáním do mapy – **v ČR i ve všech sousedních zemích: Slovensko, Rakousko, Německo, Polsko** včetně přeshraničních tras), návrhovou rychlost, maximální sklon,
 o kolik % smí být trať delší než vzdušná čára a co je pro vás důležité (málo tunelů a estakád, nebourat domy,
-vyhnout se vesnicím bez zastávky…). Program sám stáhne výškový model a mapová data, **najde optimální trasu**,
+vyhnout se vesnicím bez zastávky…). Program sám vybere optimální metrickou projekci UTM (31N–35N), stáhne výškový model a mapová data, **najde optimální trasu**,
 vloží oblouky, navrhne niveletu a spočítá:
 
-- 🗺️ **interaktivní mapu** trasy obarvenou podle typu stavby (násyp, zářez, estakáda, most, tunel),
+- 🗺️ **interaktivní mapu** trasy obarvenou podle typu stavby (násyp, zářez, estakáda, most, tunel) s rychlým přepínáním na ČR, SK, AT, DE a PL,
 - 🏗️ **statistiku staveb** – kolik a jak dlouhých tunelů, estakád a mostů, objemy zemních prací, demolice budov,
-  křížení silnic a železnic, obce u trati, průchod chráněnými územími,
+  křížení silnic a železnic, obce u trati, průchod chráněnými územími (česká i zahraniční klasifikace OSM),
 - 💰 **orientační cenu** po položkách,
-- ⏱️ **jízdní doby** a jízdní řád pro zvolený vlak (**RegioPanter, Railjet, ComfortJet, Pendolino, ICE, TGV** nebo vlastní)
+- ⏱️ **jízdní doby** a jízdní řád pro zvolený vlak (**RegioPanter, Railjet, ComfortJet, Pendolino ČD/PKP, ICE, TGV** nebo vlastní)
   s reálným zrychlením a brzděním, pobyt v zastávce 90 s, porovnání všech vlaků,
 - 🛤️ **souběh se stávající tratí** (osa do ±4 m od koleje → −50 % ceny, bez penalizací a demolic) a **se silnicí**
   (do 10 m od okraje dálnice / silnice pro motorová vozidla / I. třídy → −25 %),

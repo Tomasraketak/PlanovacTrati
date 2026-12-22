@@ -121,7 +121,7 @@ def _subgrid(grid: Grid, a, b, max_ratio: float, margin: float):
     r1 = int(np.ceil((grid.y0 - y0) / grid.res))
     r0, c0 = max(r0, 0), max(c0, 0)
     r1, c1 = min(r1, grid.nrows), min(c1, grid.ncols)
-    sub = Grid(grid.x0 + c0 * grid.res, grid.y0 - r0 * grid.res, grid.res, r1 - r0, c1 - c0)
+    sub = Grid(grid.x0 + c0 * grid.res, grid.y0 - r0 * grid.res, grid.res, r1 - r0, c1 - c0, grid.crs)
     return sub, (slice(r0, r1), slice(c0, c1)), d
 
 

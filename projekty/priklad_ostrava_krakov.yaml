@@ -1,0 +1,55 @@
+nazev: Příklad – VRT Ostrava – Katovice – Krakov (CZ/PL)
+popis: Přeshraniční ukázkový projekt (Česko → Polsko, 250 km/h, automatická projekce UTM 34N).
+body:
+- nazev: Ostrava hl. n.
+  lat: 49.85111
+  lon: 18.26722
+  typ: stanice
+- nazev: Katovice (Katowice)
+  lat: 50.25778
+  lon: 19.01722
+  typ: stanice
+- nazev: Krakov (Kraków Główny)
+  lat: 50.06833
+  lon: 19.94750
+  typ: stanice
+navrh:
+  rychlost_kmh: 250.0
+  max_sklon_promile: 25.0
+  max_sklon_stanice_promile: 2.0
+  delka_nastupiste_m: 400.0
+  max_prodlouzeni_pct: 20.0
+vahy:
+  obce: 1.0
+  budovy: 1.0
+  teren: 1.0
+  voda: 1.0
+  chranena_uzemi: 1.0
+  delka: 1.0
+vlak:
+  nazev: Pendolino PKP (ED250, 7 vozů)
+  hmotnost_t: 395.0
+  vykon_kw: 5500.0
+  max_tazna_sila_kn: 260.0
+  max_zrychleni_ms2: 0.65
+  brzdne_zpomaleni_ms2: 0.75
+  max_rychlost_kmh: 250.0
+  odpor_a_kn: 3.6
+  odpor_b_kn: 0.032
+  odpor_c_kn: 0.00058
+  nedostatek_prevyseni_mm: 0.0
+  pobyt_stanice_s: 90.0
+  rezerva_pct: 7.0
+linky:
+- nazev: Zastávkový (všechny stanice)
+  zastavky: []
+  vsechny: true
+- nazev: Expres (Ostrava – Krakov)
+  zastavky: []
+  vsechny: false
+vypocet:
+  rozliseni_m: 50.0
+  demo: false
+  stahovat_budovy: false
+  chranena_uzemi: true
+  okraj_km: 5.0

@@ -1,10 +1,10 @@
 """Digitální model terénu (DEM).
 
-Výchozí zdroj: Copernicus DEM GLO-30 (rozlišení ~30 m, volně dostupný, AWS Open Data).
+Výchozí zdroj: Copernicus DEM GLO-30 (rozlišení ~30 m, volně dostupný, AWS Open Data, globální pokrytí).
 Dlaždice 1°×1° (~40 MB) jsou uvnitř rozdělené na 4×4 bloky; přes HTTP Range se stáhnou jen bloky, které
-zasahují do oblasti výpočtu (``data/cache/dem``), a převzorkují se do metrické mřížky UTM 33N v rozlišení
-zvoleném uživatelem. Celá dlaždice se stahuje, jen když čtení po blocích selže.
-Alternativně lze zadat vlastní GeoTIFF (např. DMR 5G od ČÚZK).
+zasahují do oblasti výpočtu (``data/cache/dem``), a převzorkují se do metrické mřížky UTM (zvolené automaticky
+podle oblasti) v rozlišení zvoleném uživatelem. Celá dlaždice se stahuje, jen když čtení po blocích selže.
+Alternativně lze zadat vlastní GeoTIFF (např. DMR 5G ČÚZK, DMR 5.0 SK, DGM DE, ALS AT, NMT PL).
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import numpy as np
 import requests
 from scipy import ndimage
 
-from .geo import CRS_METRIC, Grid
+from .geo import Grid
 from .paths import cache_dir
 
 log = logging.getLogger(__name__)
@@ -210,7 +210,7 @@ def _reproject_into(src_path, grid: Grid, dst: np.ndarray) -> None:
     def prevzorkuj(zdroj, src_res_m, **kw):
         # při zhrubnutí rastru průměrujeme, jinak bilineární interpolace
         resampling = Resampling.average if grid.res > 1.5 * src_res_m else Resampling.bilinear
-        reproject(source=zdroj, destination=tmp, dst_transform=grid.transform, dst_crs=CRS_METRIC, dst_nodata=np.nan,
+        reproject(source=zdroj, destination=tmp, dst_transform=grid.transform, dst_crs=grid.crs, dst_nodata=np.nan,
                   resampling=resampling, num_threads=min(4, os.cpu_count() or 1), **kw)
 
     if isinstance(src_path, tuple):

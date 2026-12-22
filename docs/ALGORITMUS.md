@@ -1,7 +1,9 @@
 # Jak to funguje (metodika)
 
-Výpočet probíhá v 8 krocích (`planovac/pipeline.py`). Vše se počítá v metrických souřadnicích UTM 33N
-(EPSG:32633), které pokrývají celé Česko.
+Výpočet probíhá v 8 krocích (`planovac/pipeline.py`). Vše se počítá v metrických souřadnicích UTM
+(`EPSG:32631`–`EPSG:32635`), přičemž optimální UTM zóna se volí automaticky podle polohy zadaných bodů –
+pokrývá tak ČR (`EPSG:32633`) i všechny sousední země (Německo, Rakousko, Slovensko, Polsko) a přeshraniční koridory
+s minimálním zkreslením délek a poloměrů oblouků.
 
 ```
 body trasy ─► oblast ─► DEM + OSM ─► nákladová mapa ─► koridor (Dijkstra) ─► oblouky ─► niveleta (DP)
@@ -15,10 +17,11 @@ Pro každý úsek mezi sousedními body se spočítá **elipsa** s ohnisky v tě
 takže se mimo elipsy vůbec nehledá. Oblast = obálka elips + okraj; data se ale stahují jen pro elipsy samotné.
 
 ## 2. Data
-- **Výškový model**: Copernicus DEM GLO-30 (dlaždice 1°×1°, ~30 m; stahují se jen potřebné bloky 1024×1024), převzorkovaný na zvolené rozlišení
-  (výchozí 50 m). Alternativně vlastní GeoTIFF (např. DMR 5G ČÚZK).
+- **Výškový model**: Copernicus DEM GLO-30 (dlaždice 1°×1°, ~30 m, globální pokrytí; stahují se jen potřebné bloky
+  1024×1024), převzorkovaný na zvolené rozlišení a UTM zónu oblasti. Alternativně vlastní GeoTIFF (např. DMR 5G ČÚZK,
+  DMR 5.0 SK, DGM DE, ALS AT, NMT PL).
 - **OpenStreetMap** (Overpass API; záložně **Overture Maps** přes `planovac/zdroje.py`, čtení parquet po řádkových skupinách): zástavba (landuse), obce, vodní plochy a řeky, silnice I./II. třídy, dálnice,
-  železnice, chráněná území a středy budov.
+  železnice, chráněná území (vč. značení v DE/AT/PL/SK – Nationalpark, NSG, LSG, FFH, Europaschutzgebiet, Park Narodowy, Rezerwat, CHKO) a středy budov (cache ve WGS84 sdílená napříč zónami).
 
 ## 3. Nákladová mapa (`costsurface.py`)
 Každá buňka rastru dostane „cenu za metr trati“ (1 = trať v rovině v polích):

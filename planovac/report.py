@@ -11,10 +11,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .geo import to_lonlat, xy_array_to_latlon
+from .geo import CRS_METRIC, crs_popis, to_lonlat, utm_zona, xy_array_to_latlon
 from .pipeline import Result
 from .structures import BARVY, NAZVY, OBJEKTY, ESTAKADA, MOST, TUNEL, HLOUBENY, runs
 from .traction import fmt_cas
+
+
+def _crs(r: Result) -> str:
+    return getattr(getattr(r, "grid", None), "crs", CRS_METRIC)
 
 
 # =========================================================================== souhrn
@@ -76,6 +80,7 @@ def souhrn(r: Result) -> dict:
         "soubeh_zel_km": sum(u.delka for u in r.soubeh if u.druh == "stávající trať") / 1000,
         "soubeh_sil_km": sum(u.delka for u in r.soubeh if u.druh == "silnice") / 1000,
         "sleva_soubeh_mil": r.sleva_soubeh_mil,
+        "crs": _crs(r),
     }
 
 
@@ -128,6 +133,7 @@ def souhrn_text(r: Result) -> str:
             lines.append("Vlak × auto (" + ", ".join(sorted({a.zdroj for a in r.auto})) + "):")
             lines += [f"  • {x['Z']} → {x['Do']}: vlak {x['Vlak']}, auto {x['Auto']} (rozdíl {x['Rozdíl [min]']} min)"
                       for _, x in t.iterrows()]
+    lines.append(f"Projekce výpočtu: {crs_popis(s['crs'])}")
     zd = getattr(r.osm, "zdroje", {})
     if zd:
         lines.append("Zdroje dat: " + "; ".join(f"{k} – {v}" for k, v in zd.items()))
@@ -387,7 +393,7 @@ def tab_obce(r: Result) -> pd.DataFrame:
 
 
 def tab_chranena(r: Result) -> pd.DataFrame:
-    stupne = {1: "nejpřísnější (NP, NPR)", 2: "rezervace / Natura 2000", 3: "CHKO a ostatní"}
+    stupne = {1: "nejpřísnější (NP, NPR)", 2: "rezervace / Natura 2000", 3: "CHKO / přírodní park / ostatní"}
     return pd.DataFrame([{"Území": n, "Stupeň ochrany": stupne.get(lv, lv), "Délka mimo tunel [m]": round(L)}
                          for n, lv, L in r.analyza.chranena_delky])
 
@@ -401,11 +407,12 @@ def _cost_overlay_png(r: Result):
     from PIL import Image
 
     g = r.grid
+    crs = _crs(r)
     src = np.log10(np.clip(r.cost.cost, 1, 100)).astype(np.float32) / 2.0  # 0..1
     w, s_, e, n = g.bounds[0], g.bounds[1], g.bounds[2], g.bounds[3]
-    tr, wd, ht = calculate_default_transform("EPSG:32633", "EPSG:4326", g.ncols, g.nrows, w, s_, e, n)
+    tr, wd, ht = calculate_default_transform(crs, "EPSG:4326", g.ncols, g.nrows, w, s_, e, n)
     dst = np.full((ht, wd), np.nan, dtype=np.float32)
-    reproject(src, dst, src_transform=g.transform, src_crs="EPSG:32633", dst_transform=tr, dst_crs="EPSG:4326",
+    reproject(src, dst, src_transform=g.transform, src_crs=crs, dst_transform=tr, dst_crs="EPSG:4326",
               resampling=Resampling.bilinear, dst_nodata=np.nan)
     v = np.clip(np.nan_to_num(dst, nan=0.0), 0.0, 1.0)
     # barevná škála: průhledná -> žlutá -> červená -> fialová
@@ -447,7 +454,8 @@ def build_map(r: Result, cost_layer: bool = True, fit: bool = True):
     import folium
     from folium import plugins
 
-    latlon = xy_array_to_latlon(r.osa.xy)
+    crs = _crs(r)
+    latlon = xy_array_to_latlon(r.osa.xy, crs=crs)
     lat = [p[0] for p in latlon]
     lon = [p[1] for p in latlon]
     # počáteční zoom z rozsahu trasy (fitBounds v neviditelné záložce nefunguje)
@@ -476,7 +484,7 @@ def build_map(r: Result, cost_layer: bool = True, fit: bool = True):
     fg_air.add_to(m)
     fg_kor = folium.FeatureGroup("Koridor před vložením oblouků", show=False)
     for k in r.koridory:
-        folium.PolyLine(xy_array_to_latlon(k.xy), color="#8e44ad", weight=2, dash_array="4 6").add_to(fg_kor)
+        folium.PolyLine(xy_array_to_latlon(k.xy, crs=crs), color="#8e44ad", weight=2, dash_array="4 6").add_to(fg_kor)
     fg_kor.add_to(m)
 
     # osa po úsecích
@@ -574,7 +582,7 @@ def build_map(r: Result, cost_layer: bool = True, fit: bool = True):
     if len(r.analyza.demolice_idx):
         fg_d = folium.FeatureGroup(f"Demolice ({len(r.analyza.demolice_idx)})", show=True)
         pts = r.osm.budovy[r.analyza.demolice_idx]
-        lo, la = to_lonlat(pts[:, 0], pts[:, 1])
+        lo, la = to_lonlat(pts[:, 0], pts[:, 1], crs=crs)
         for a, b in zip(la, lo):
             folium.CircleMarker([float(a), float(b)], radius=4, color="#c0392b", fill=True, fill_color="#e74c3c",
                                 fill_opacity=0.9, weight=1, tooltip="budova k demolici").add_to(fg_d)
@@ -604,7 +612,14 @@ def fig_profil(r: Result):
     km = r.osa.s / 1000
     fig = go.Figure()
     zmin = float(min(r.z_teren.min(), r.z_kolej.min())) - 20
-    fig.add_trace(go.Scatter(x=km, y=r.z_teren, name="terén", fill="tozeroy", line=dict(color="#a1887f", width=1),
+    if zmin < 0:
+        # pobřežní nížiny / poldery pod 0 m n. m. (severní Německo, Polsko) – výplň terénu dolů k zmin
+        fig.add_trace(go.Scatter(x=[float(km[0]), float(km[-1])], y=[zmin, zmin], mode="lines",
+                                 line=dict(width=0), showlegend=False, hoverinfo="skip"))
+        fill_mode = "tonexty"
+    else:
+        fill_mode = "tozeroy"
+    fig.add_trace(go.Scatter(x=km, y=r.z_teren, name="terén", fill=fill_mode, line=dict(color="#a1887f", width=1),
                              fillcolor="rgba(161,136,127,0.35)", hovertemplate="km %{x:.2f}<br>terén %{y:.1f} m<extra></extra>"))
     for t in range(len(NAZVY)):
         mask = r.analyza.typy == t
@@ -712,7 +727,8 @@ def fig_rozpocet(r: Result):
 
 def to_geojson(r: Result) -> str:
     feats = []
-    latlon = xy_array_to_latlon(r.osa.xy)
+    crs = _crs(r)
+    latlon = xy_array_to_latlon(r.osa.xy, crs=crs)
     s = r.osa.s
     for t, a, b in runs(r.analyza.typy):
         a0, b1 = max(a - 1, 0), min(b + 1, len(latlon) - 1)
@@ -748,7 +764,7 @@ def to_geojson(r: Result) -> str:
                 "geometry": {"type": "LineString", "coordinates": [[latlon[i][1], latlon[i][0]] for i in idx]}})
     if len(r.analyza.demolice_idx):
         pts = r.osm.budovy[r.analyza.demolice_idx]
-        lo, la = to_lonlat(pts[:, 0], pts[:, 1])
+        lo, la = to_lonlat(pts[:, 0], pts[:, 1], crs=crs)
         for a, b in zip(lo, la):
             feats.append({"type": "Feature", "properties": {"typ": "demolice"},
                           "geometry": {"type": "Point", "coordinates": [float(a), float(b)]}})
@@ -760,7 +776,7 @@ def to_kml(r: Result) -> str:
         hexc = hexc.lstrip("#")
         return f"ff{hexc[4:6]}{hexc[2:4]}{hexc[0:2]}"
 
-    latlon = xy_array_to_latlon(r.osa.xy)
+    latlon = xy_array_to_latlon(r.osa.xy, crs=_crs(r))
     s = r.osa.s
     out = ['<?xml version="1.0" encoding="UTF-8"?>', '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
            f"<name>{html.escape(r.project.nazev)}</name>"]
@@ -785,11 +801,14 @@ def to_kml(r: Result) -> str:
 
 
 def to_csv(r: Result) -> str:
-    lon, lat = to_lonlat(r.osa.xy[:, 0], r.osa.xy[:, 1])
+    crs = _crs(r)
+    lon, lat = to_lonlat(r.osa.xy[:, 0], r.osa.xy[:, 1], crs=crs)
     v = np.interp(r.osa.s, r.jizda.s, r.jizda.v_kmh)
+    z = utm_zona(crs)
+    xcol, ycol = (f"x_utm{z}", f"y_utm{z}") if z is not None else ("x_m", "y_m")
     df = pd.DataFrame({
         "km": np.round(r.osa.s / 1000, 4), "lat": np.round(lat, 6), "lon": np.round(lon, 6),
-        "x_utm33": np.round(r.osa.xy[:, 0], 1), "y_utm33": np.round(r.osa.xy[:, 1], 1),
+        xcol: np.round(r.osa.xy[:, 0], 1), ycol: np.round(r.osa.xy[:, 1], 1), "crs": crs,
         "teren_m": np.round(r.z_teren, 2), "niveleta_m": np.round(r.z_kolej, 2),
         "vyska_nad_terenem_m": np.round(r.z_kolej - r.z_teren, 2),
         "sklon_promile": np.round(r.sklon_promile(), 2),
@@ -849,7 +868,8 @@ def to_html_report(r: Result) -> str:
 <style>{REPORT_CSS}</style></head><body>
 <header><h1>🚄 {html.escape(r.project.nazev)}</h1>
 <p>Návrhová rychlost {r.project.navrh.rychlost_kmh:.0f} km/h · max. sklon {r.project.navrh.max_sklon_promile:g} ‰ ·
-min. poloměr {r.project.navrh.min_polomer():.0f} m · vygenerováno {datetime.now():%d. %m. %Y %H:%M} programem Plánovač tratí</p></header>
+min. poloměr {r.project.navrh.min_polomer():.0f} m · {html.escape(crs_popis(S['crs']))} ·
+vygenerováno {datetime.now():%d. %m. %Y %H:%M} programem Plánovač tratí</p></header>
 <main>
 <div class="kpis">{kpi_html}</div>
 {warn}
