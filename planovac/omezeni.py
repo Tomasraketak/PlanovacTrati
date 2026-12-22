@@ -65,6 +65,11 @@ def polomer_pro_rychlost(v_kmh: float, navrh: NavrhoveParametry) -> float:
     return math.ceil(r / 50.0) * 50.0
 
 
+def rychlost_u_konce(d_m: float, a_ms2: float = 0.6, rezerva_m: float = 300.0) -> float:
+    """Rychlost [km/h], kterou má rozjíždějící se / brzdící vlak ``d_m`` metrů od koncové stanice (s rezervou)."""
+    return 3.6 * math.sqrt(2.0 * a_ms2 * (max(d_m, 0.0) + rezerva_m))
+
+
 def rychlost_pro_polomer(R: float, navrh: NavrhoveParametry) -> float:
     v = math.sqrt(R * (navrh.prevyseni_mm + navrh.nedostatek_prevyseni_mm) / 11.8)
     return min(navrh.rychlost_kmh, math.floor(v / 5.0) * 5.0)
@@ -156,6 +161,13 @@ def najdi_omezeni(
         return zaklad, [], protokol
     puvodni = useky_z_osy(zaklad.osa, navrh)
 
+    def jen_nove(useky, osa):
+        """Bez úseků, které už měla základní osa (oblouky u koncových stanic, příliš blízké zadané body)."""
+        posun = osa.delka - zaklad.osa.delka      # za změněným místem se staničení posune
+        return [u for u in useky if not any(
+            abs(u.min_polomer_m - z.min_polomer_m) < 0.05 * z.min_polomer_m
+            and min(abs(u.s0 - z.s0), abs(u.s0 - z.s0 - posun)) < 50 for z in puvodni)]
+
     ulohy = []                     # (index pravidla, okno, s0, s1, rychlost)
     pocet_oken = {}
     for ri, pr in enumerate(pravidla):
@@ -174,7 +186,7 @@ def najdi_omezeni(
         Rz = polomer_pro_rychlost(v, navrh)
         osa = navrhni([(s0, s1, Rz)])
         useky = useky_z_osy(osa, navrh)
-        nove = [u for u in useky if not any(abs(u.s0 - z.s0) < 50 and abs(u.s1 - z.s1) < 50 for z in puvodni)]
+        nove = jen_nove(useky, osa)
         if not nove:
             return None
         if max(u.delka for u in nove) > pr.max_delka_m + 1:
@@ -183,7 +195,7 @@ def najdi_omezeni(
         if zpresni is not None:
             osa = zpresni(osa)
             useky = useky_z_osy(osa, navrh)
-            nove = [u for u in useky if not any(abs(u.s0 - z.s0) < 50 and abs(u.s1 - z.s1) < 50 for z in puvodni)]
+            nove = jen_nove(useky, osa)
             if not nove:
                 return None
             if max(u.delka for u in nove) > pr.max_delka_m + 1:
@@ -241,9 +253,9 @@ def najdi_omezeni(
         osa = navrhni([(p[0], p[1], p[2]) for p in prijate])
         if zpresni is not None:
             osa = zpresni(osa)
-        useky = useky_z_osy(osa, navrh)
+        useky = jen_nove(useky_z_osy(osa, navrh), osa)
         var = vyhodnot(osa)
-        if (var.J < zaklad.J and var.demolice <= zaklad.demolice and len(useky) <= cfg.max_pocet
+        if (useky and var.J < zaklad.J and var.demolice <= zaklad.demolice and len(useky) <= cfg.max_pocet
                 and all(cfg.usek_povolen(u.delka, u.rychlost_kmh) for u in useky)):
             # přiřadit k výsledným úsekům úspory jednotlivých kandidátů (podle polohy)
             for u in useky:

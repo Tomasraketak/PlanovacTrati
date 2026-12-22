@@ -13,3 +13,4 @@ streamlit-folium>=0.22
 folium>=0.17
 plotly>=5.20
 pyarrow>=14
+tifffile>=2022.8.12

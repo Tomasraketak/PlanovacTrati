@@ -88,6 +88,16 @@ py -3 -m venv .venv
 
 ---
 
+## 🆕 Novinky v 2.1
+
+- **Plynulejší trať bez propadů rychlosti u stanic** – opraven prudký oblouk (i pod 100 m poloměru), který vznikal
+  hned vedle mezilehlé stanice po dlouhé rovině. Zbytečné oblouky se odebírají a menší oblouky smějí být jen u první
+  a poslední stanice, kde vlak stejně teprve zrychluje.
+- **Mnohem méně stahování** – data se berou jen pro území, kudy trasa smí vést; z výškového modelu jen potřebné bloky,
+  z Overture Maps bez indexu celého světa (dříve stovky MB) a z Overpassu všechny vrstvy jedním dotazem.
+- **Rychlejší výpočet** nákladové mapy; stejné varianty osy se nepočítají dvakrát.
+- **Srozumitelná varování** – když jsou body moc blízko sebe, program řekne kde a na kolik musí vlak zpomalit.
+
 ## 🆕 Novinky v 2.0
 
 - **Podzemní a vyvýšené stanice i zastávky s nastavitelnou hloubkou** – u každé stanice či zastávky lze v panelu
@@ -124,8 +134,8 @@ py -3 -m venv .venv
    a **průjezdní body** (trať jimi povede, vlak nezastaví) – program je sám zařadí do pořadí a pojmenuje
    a **průjezdní body** (trasa tudy musí vést). Body lze i vyhledat podle názvu nebo upravit v tabulce.
 3. Vlevo nastavte **rychlost, max. sklon, max. prodloužení proti vzdušné čáře**, priority a ceny.
-4. Klikněte **🚀 Navrhnout trať**. První výpočet v nové oblasti stahuje data (výškový model ~40 MB na
-   1°×1°, OpenStreetMap) – může trvat několik minut. Další výpočty už jedou z cache za desítky sekund.
+4. Klikněte **🚀 Navrhnout trať**. První výpočet v nové oblasti stahuje data (výškový model,
+   OpenStreetMap) – obvykle do několika minut. Další výpočty už jedou z cache za desítky sekund.
 5. Prohlédněte výsledky na kartách **Výsledek, Profil, Stavby, Rozpočet, Jízdní doby** a stáhněte **Export**.
 
 ![Zadání trasy](docs/img/zadani.png)

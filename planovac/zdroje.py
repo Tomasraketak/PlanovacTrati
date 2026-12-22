@@ -2,7 +2,12 @@
 
 Overture publikuje budovy, silnice, železnice, vodu, využití území a sídla jako parquet soubory
 prostorově seřazené po řádkových skupinách. Čte se přes HTTP Range (jen potřebné řádkové skupiny,
-jen potřebné sloupce), takže se nestahuje celá země. Index statistik souborů se uloží do cache.
+jen potřebné sloupce), takže se nestahuje celá země.
+
+Soubory jednoho typu pokrývají celý svět a jsou seřazené prostorově. Patička každého má 0,5–2 MB, takže přečíst je
+všechny (512 souborů budov) znamená stáhnout stovky MB. Proto je v balíčku ``overture_rozlozeni.json`` – přibližné
+území každého souboru – a čtou se jen patičky souborů kolem zadané oblasti. Kdyby se rozložení v novém vydání
+změnilo (jiný počet souborů nebo mezera v pokrytí oblasti), přečte se index celý jako dřív.
 Využívá se jen ``pyarrow`` (je součástí Streamlitu) a ``requests`` – žádná další závislost.
 """
 from __future__ import annotations
@@ -13,6 +18,8 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -60,11 +67,11 @@ def _zapis_text_atomicky(path, text: str) -> None:
 
 
 def vydani() -> str:
-    """Poslední vydání Overture (cache na disku; při chybě poslední známé)."""
+    """Poslední vydání Overture (cache na disku 30 dní, vydání zůstávají dostupná 60; při chybě poslední známé)."""
     f = cache_dir("overture") / "vydani.json"
     try:
         d = json.loads(f.read_text(encoding="utf-8"))
-        if time.time() - d["cas"] < 7 * 86400:
+        if time.time() - d["cas"] < 30 * 86400:
             return d["vydani"]
     except Exception:
         pass
@@ -163,24 +170,25 @@ def _soubory(theme: str, typ: str, rel: str) -> list[str]:
 
 
 def _stat_soubor(klic: str) -> tuple[list[list[float]], int]:
+    """([[W, E, S, N, řádků] pro každou řádkovou skupinu], velikost souboru)."""
     import pyarrow.parquet as pq
 
     with _RangeFile(BUCKET + klic) as rf:
         size = rf.size
-        pf = pq.ParquetFile(rf)
-        md = pf.metadata
+        md = pq.ParquetFile(rf).metadata
+        nazvy = ("bbox.xmin", "bbox.xmax", "bbox.ymin", "bbox.ymax")
+        sl = {}
+        if md.num_row_groups:
+            rg0 = md.row_group(0)
+            sl = {p: c for c in range(rg0.num_columns) if (p := rg0.column(c).path_in_schema) in nazvy}
         out = []
         for g in range(md.num_row_groups):
             rg = md.row_group(g)
-            v = {}
-            for c in range(rg.num_columns):
-                col = rg.column(c)
-                if col.path_in_schema in ("bbox.xmin", "bbox.xmax", "bbox.ymin", "bbox.ymax") and col.statistics:
-                    v[col.path_in_schema] = (col.statistics.min, col.statistics.max)
-            if len(v) < 4:
+            st = [rg.column(sl[p]).statistics if p in sl else None for p in nazvy]
+            if any(x is None for x in st):
                 out.append([-180, 180, -90, 90, rg.num_rows])
             else:
-                out.append([v["bbox.xmin"][0], v["bbox.xmax"][1], v["bbox.ymin"][0], v["bbox.ymax"][1], rg.num_rows])
+                out.append([st[0].min, st[1].max, st[2].min, st[3].max, rg.num_rows])
     return out, size
 
 
@@ -199,26 +207,69 @@ class jen_z_cache:
         _rezim.jen_cache = self._puvodni
 
 
-def _index(theme: str, typ: str, rel: str, progress: Progress | None) -> tuple[dict[str, list[list[float]]], dict[str, int]]:
-    """Statistiky řádkových skupin a velikosti všech souborů vrstvy (cache; nepodařené soubory se příště doplní)."""
+OKRAJ_NAPOVEDY_DEG = 1.0      # o kolik se území z nápovědy rozšíří (hranice souborů se mezi vydáními posouvají)
+
+
+@lru_cache(maxsize=1)
+def _rozlozeni() -> dict:
+    try:
+        return json.loads((Path(__file__).parent / "overture_rozlozeni.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _kandidati(theme: str, typ: str, klice: list[str], bbox) -> list[str] | None:
+    """Soubory, které podle nápovědy zasahují do ``bbox``; None = nápověda chybí nebo neodpovídá vydání."""
+    r = _rozlozeni().get(f"{theme}_{typ}")
+    if not r or len(r) != len(klice):
+        return None
+    w, s, e, n = bbox
+    o = OKRAJ_NAPOVEDY_DEG
+    return [k for k, (x0, x1, y0, y1) in zip(klice, r) if x1 >= w - o and x0 <= e + o and y1 >= s - o and y0 <= n + o]
+
+
+def _pokryto(idx: dict, klice, bbox, podil: float = 0.97) -> bool:
+    """Pokrývají řádkové skupiny souborů ``klice`` (skoro) celý ``bbox``? Mezera = soubor, o kterém nevíme."""
+    w, s, e, n = bbox
+    xs, ys = np.linspace(w, e, 41), np.linspace(s, n, 41)
+    m = np.zeros((41, 41), dtype=bool)
+    for k in klice:
+        for x0, x1, y0, y1, _ in idx.get(k, ()):
+            if x1 >= w and x0 <= e and y1 >= s and y0 <= n:
+                m |= ((ys >= y0) & (ys <= y1))[:, None] & ((xs >= x0) & (xs <= x1))[None, :]
+    return float(m.mean()) >= podil
+
+
+_zamky_indexu: dict[str, threading.Lock] = {}
+
+
+def _index(theme: str, typ: str, rel: str, progress: Progress | None,
+           bbox=None) -> tuple[dict[str, list[list[float]]], dict[str, int]]:
+    """Statistiky řádkových skupin a velikosti souborů vrstvy zasahujících do ``bbox`` (None = všech).
+
+    Index se ukládá na disk a podle potřeby doplňuje – přečtené patičky se nikdy nečtou znovu.
+    """
     f = cache_dir("overture") / f"index_{rel}_{theme}_{typ}.json"
     with _zamek:
+        zamek = _zamky_indexu.setdefault(f.name, threading.Lock())
+    with zamek:
         idx: dict = {}
         sizes: dict[str, int] = {}
-        chybi_klice: list[str] | None = None
+        klice: list[str] | None = None
         if f.exists():
             try:
                 idx = json.loads(f.read_text(encoding="utf-8"))
                 chybi_klice = idx.pop("_chybi", [])
                 sizes = idx.pop("_sizes", {}) or {}
+                klice = sorted(set(idx) | set(chybi_klice))
                 if not chybi_klice:
                     return idx, sizes
             except Exception:
-                idx, sizes, chybi_klice = {}, {}, None
-        if progress:
-            progress(f"Overture Maps: vytvářím index {theme}/{typ} (jednorázově) …")
-        klice = chybi_klice if chybi_klice is not None else _soubory(theme, typ, rel)
+                idx, sizes, klice = {}, {}, None
+        if klice is None:
+            klice = sorted(_soubory(theme, typ, rel))
         if not klice:
+            (cache_dir("overture") / "vydani.json").unlink(missing_ok=True)      # vydání už zmizelo → příště zjistit nové
             raise ZdrojError(f"Overture Maps: vydání {rel} neobsahuje {theme}/{typ}")
 
         def bezpecne(k):
@@ -228,18 +279,101 @@ def _index(theme: str, typ: str, rel: str, progress: Progress | None) -> tuple[d
                 log.warning("Overture: %s: %s", k[-40:], str(e)[:120])
                 return None
 
-        with ThreadPoolExecutor(8) as ex:
-            stat = list(ex.map(bezpecne, klice))
-        for k, st in zip(klice, stat):
-            if st is not None:
-                idx[k], sizes[k] = st
-        chybi = [k for k, st in zip(klice, stat) if st is None]
+        def nacti(seznam):
+            chybejici = [k for k in seznam if k not in idx]
+            if not chybejici:
+                return 0
+            if progress:
+                progress(f"Overture Maps: čtu index {theme}/{typ} ({len(chybejici)} z {len(klice)} souborů) …")
+            with ThreadPoolExecutor(min(16, len(chybejici))) as ex:
+                for k, st in zip(chybejici, ex.map(bezpecne, chybejici)):
+                    if st is not None:
+                        idx[k], sizes[k] = st
+            _zapis_text_atomicky(f, json.dumps({**idx, "_chybi": [k for k in klice if k not in idx], "_sizes": sizes}))
+            return sum(1 for k in chybejici if k not in idx)
+
+        kand = _kandidati(theme, typ, klice, bbox) if bbox is not None else None
+        nepreceteno = nacti(kand) if kand else 0
+        if not kand or (not nepreceteno and not _pokryto(idx, kand, bbox)):
+            nepreceteno = nacti(klice)
         if not idx:
             raise ZdrojError("Overture Maps: nepodařilo se načíst žádný soubor")
-        _zapis_text_atomicky(f, json.dumps({**idx, "_chybi": chybi, "_sizes": sizes}))
-        if chybi and progress:
-            progress(f"Overture Maps: {len(chybi)} souborů se nepodařilo načíst, doplní se při dalším spuštění.")
+        if nepreceteno and progress:
+            progress(f"Overture Maps: {nepreceteno} souborů se nepodařilo načíst, doplní se při dalším spuštění.")
         return idx, sizes
+
+
+def _soubor_cache(theme: str, typ: str, bbox, sloupce: list[str]):
+    import hashlib
+
+    key = hashlib.sha1(f"{theme}|{typ}|{tuple(bbox)}|{sloupce}".encode()).hexdigest()[:20]
+    return cache_dir("overture") / f"{key}.parquet"
+
+
+def _v_obdelniku(t, bbox):
+    import pyarrow.compute as pc
+
+    w, s, e, n = bbox
+    b = t["bbox"]
+    return t.filter(pc.and_(pc.and_(pc.greater_equal(pc.struct_field(b, "xmax"), w),
+                                    pc.less_equal(pc.struct_field(b, "xmin"), e)),
+                            pc.and_(pc.greater_equal(pc.struct_field(b, "ymax"), s),
+                                    pc.less_equal(pc.struct_field(b, "ymin"), n))))
+
+
+def predstahni(theme: str, typ: str, obdelniky: list, sloupce: list[str], progress: Progress | None = None) -> None:
+    """Stáhne najednou všechny ``obdelniky``, které ještě nejsou v cache, a uloží každý zvlášť (viz ``cti``).
+
+    Bloky parquetu jsou větší než dlaždice; při stahování po jedné by se tentýž blok stahoval mnohokrát.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    chybi = [tuple(b) for b in obdelniky if not _soubor_cache(theme, typ, b, sloupce).exists()]
+    if not chybi:
+        return
+    if getattr(_rezim, "jen_cache", False):
+        raise ZdrojError("Overture Maps: oblast není v cache")
+    obal = (min(b[0] for b in chybi), min(b[1] for b in chybi), max(b[2] for b in chybi), max(b[3] for b in chybi))
+    idx, sizes = _index(theme, typ, vydani(), progress, obal)
+    po_souborech = {}
+    for k, rgs in idx.items():
+        gs = [g for g, st in enumerate(rgs)
+              if any(st[1] >= w and st[0] <= e and st[3] >= s and st[2] <= n for w, s, e, n in chybi)]
+        if gs:
+            po_souborech[k] = gs
+    if progress:
+        progress(f"Overture Maps: čtu {theme}/{typ} ({sum(map(len, po_souborech.values()))} bloků) …")
+    cols = list(dict.fromkeys(sloupce + ["bbox"]))
+    # po jednotlivých blocích: víc souběžných spojení a po oříznutí na oblast málo paměti
+    ukoly = [(k, g) for k, gs in po_souborech.items() for g in gs]
+
+    def cti_blok(it):
+        k, g = it
+        with _RangeFile(BUCKET + k, size=sizes.get(k)) as rf:
+            return _v_obdelniku(_metadata_soubor(k, rf).read_row_group(g, columns=cols), obal)
+
+    meta: dict = {}
+    meta_zamky = {k: threading.Lock() for k in po_souborech}
+
+    def _metadata_soubor(k, rf):
+        with meta_zamky[k]:                        # patička souboru jen jednou, i když se z něj čte víc bloků
+            if k not in meta:
+                meta[k] = pq.read_metadata(rf)
+        return pq.ParquetFile(rf, metadata=meta[k])
+
+    with ThreadPoolExecutor(8) as ex:
+        tabs = list(ex.map(cti_blok, ukoly))
+    tab = pa.concat_tables(tabs) if tabs else pa.table({c: [] for c in cols})
+    for b in chybi:
+        cf = _soubor_cache(theme, typ, b, sloupce)
+        tmp = cf.with_name(f"{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            pq.write_table(_v_obdelniku(tab, b) if tabs else tab, tmp)
+            os.replace(tmp, cf)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def cti(theme: str, typ: str, bbox, sloupce: list[str], progress: Progress | None = None):
@@ -248,58 +382,16 @@ def cti(theme: str, typ: str, bbox, sloupce: list[str], progress: Progress | Non
     Cache výsledku je na disku (klíč = vrstva, obdélník, sloupce – bez vydání, aby nové měsíční vydání Overture
     nevynutilo stažení všeho znovu).
     """
-    import hashlib
-
-    import pyarrow as pa
-    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
-    w, s, e, n = bbox
-    key = hashlib.sha1(f"{theme}|{typ}|{tuple(bbox)}|{sloupce}".encode()).hexdigest()[:20]
-    cf = cache_dir("overture") / f"{key}.parquet"
+    cf = _soubor_cache(theme, typ, bbox, sloupce)
     if cf.exists():
         try:
             return pq.read_table(cf)
         except Exception:
-            try:
-                cf.unlink(missing_ok=True)
-            except OSError:
-                pass
-    if getattr(_rezim, "jen_cache", False):
-        raise ZdrojError("Overture Maps: oblast není v cache")
-    rel = vydani()
-    idx, sizes = _index(theme, typ, rel, progress)
-    ukoly = [(k, g) for k, rgs in idx.items() for g, st in enumerate(rgs)
-             if st[1] >= w and st[0] <= e and st[3] >= s and st[2] <= n]
-    if progress:
-        progress(f"Overture Maps: čtu {theme}/{typ} ({len(ukoly)} bloků) …")
-    po_souborech: dict[str, list[int]] = {}
-    for k, g in ukoly:
-        po_souborech.setdefault(k, []).append(g)
-    cols = list(dict.fromkeys(sloupce + ["bbox"]))
-
-    def cti_soubor(item):
-        k, gs = item
-        with _RangeFile(BUCKET + k, size=sizes.get(k)) as rf:
-            pf = pq.ParquetFile(rf)
-            return pf.read_row_groups(gs, columns=cols)
-
-    tabs = []
-    with ThreadPoolExecutor(6) as ex:
-        for t in ex.map(cti_soubor, po_souborech.items()):
-            m = pc.and_(pc.and_(pc.greater_equal(pc.struct_field(t["bbox"], "xmax"), w),
-                                pc.less_equal(pc.struct_field(t["bbox"], "xmin"), e)),
-                        pc.and_(pc.greater_equal(pc.struct_field(t["bbox"], "ymax"), s),
-                                pc.less_equal(pc.struct_field(t["bbox"], "ymin"), n)))
-            tabs.append(t.filter(m))
-    tab = pa.concat_tables(tabs) if tabs else pa.table({c: [] for c in cols})
-    tmp = cf.with_name(f"{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        pq.write_table(tab, tmp)
-        os.replace(tmp, cf)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-    return tab
+            cf.unlink(missing_ok=True)
+    predstahni(theme, typ, [bbox], sloupce, progress)
+    return pq.read_table(cf)
 
 
 # ----------------------------------------------------------------- vrstvy pro planovac
