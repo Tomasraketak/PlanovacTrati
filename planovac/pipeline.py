@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from typing import Callable
 
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import shapely
 from scipy.spatial import cKDTree
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Polygon
 from shapely.ops import unary_union
 
 from . import paralelne
@@ -86,20 +86,34 @@ class Result:
         return np.gradient(self.z_kolej, self.osa.s) * 1000.0
 
 
-def _area_bounds(pts: list[tuple[float, float]], ratio: float, margin: float):
-    xs, ys = [], []
+def _elipsy(pts: list[tuple[float, float]], ratio: float, margin: float = 0.0) -> list[np.ndarray]:
+    """Elipsy, ze kterých trasa jednotlivých úseků nemůže vybočit (jinak by překročila povolené prodloužení)."""
+    out = []
+    t = np.linspace(0, 2 * np.pi, 72)
     for a, b in zip(pts[:-1], pts[1:]):
         d = np.hypot(b[0] - a[0], b[1] - a[1])
         sa = ratio * d / 2
-        sb = np.sqrt(max(sa ** 2 - (d / 2) ** 2, 0))
+        sb = np.sqrt(max(sa ** 2 - (d / 2) ** 2, 0)) + margin
+        sa += margin
         cx, cy = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
         ang = np.arctan2(b[1] - a[1], b[0] - a[0])
-        t = np.linspace(0, 2 * np.pi, 72)
-        ex = cx + sa * np.cos(t) * np.cos(ang) - sb * np.sin(t) * np.sin(ang)
-        ey = cy + sa * np.cos(t) * np.sin(ang) + sb * np.sin(t) * np.cos(ang)
-        xs += list(ex)
-        ys += list(ey)
-    return min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin
+        out.append(np.column_stack([cx + sa * np.cos(t) * np.cos(ang) - sb * np.sin(t) * np.sin(ang),
+                                    cy + sa * np.cos(t) * np.sin(ang) + sb * np.sin(t) * np.cos(ang)]))
+    return out
+
+
+def _area_bounds(pts: list[tuple[float, float]], ratio: float, margin: float):
+    xy = np.vstack(_elipsy(pts, ratio))
+    return xy[:, 0].min() - margin, xy[:, 1].min() - margin, xy[:, 0].max() + margin, xy[:, 1].max() + margin
+
+
+def _oblast_dat(pts: list[tuple[float, float]], ratio: float, okraj_m: float):
+    """Území (polygon lon/lat), pro které jsou potřeba data: elipsy přípustných tras + malý okraj."""
+    casti = []
+    for e in _elipsy(pts, ratio, min(okraj_m, 1500.0) + 200.0):
+        lo, la = to_lonlat(e[:, 0], e[:, 1])
+        casti.append(Polygon(np.column_stack([lo, la])).buffer(0))
+    return unary_union(casti)
 
 
 def run_project(project: Project, progress: Progress | None = None) -> Result:
@@ -143,15 +157,17 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
     else:
         osm_mod.nastav_zdroj(vyp.zdroj_dat)
         bbox_ll = grid.bbox_lonlat(0.005)
+        oblast_ll = _oblast_dat(body_xy, ratio, vyp.okraj_km * 1000)
         prog(0.08, "Stahuji výškový model a mapová data (souběžně) …")
         with ThreadPoolExecutor(max_workers=2) as ex_io:
-            f_dem = ex_io.submit(dem.load_dem, grid, vyp.vlastni_dem, lambda m: prog(0.10, m))
+            f_dem = ex_io.submit(dem.load_dem, grid, vyp.vlastni_dem, lambda m: prog(0.10, m), oblast_ll)
             f_osm = ex_io.submit(
                 osm_mod.fetch_area,
                 bbox_ll,
                 vyp.stahovat_budovy,
                 vyp.chranena_uzemi,
                 lambda m: prog(0.18, m),
+                oblast_ll,
             )
             z = f_dem.result()
             osm = f_osm.result()
@@ -217,19 +233,22 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
         o = fit(kor)
         return kor, o, var + o.varovani
 
-    # zóna u stanic: vlak tu stejně brzdí / rozjíždí se, takže menší oblouk (až pro rychlost_u_stanice_kmh)
-    # stojí málo času a osa může sledovat koridor místo velkých oklik; použije se, jen když vyjde lépe
+    # zóna u KONCOVÝCH stanic: vlak se tu rozjíždí / brzdí, takže menší oblouk nic nestojí a osa může sledovat koridor
+    # místo velkých oklik. Poloměr nikdy neklesne pod to, co dovolí rozjezdová křivka – oblouk tedy vlak nezpomalí.
+    # U mezilehlých stanic ne: projíždějí tudy expresy, pro které by to byl propad rychlosti uprostřed trati.
     zona_st = None
-    if nav.zona_stanice_m > 0 and nav.rychlost_u_stanice_kmh > 0 and stanice_xy:
-        R_st = min(Rmin, omezeni.polomer_pro_rychlost(nav.rychlost_u_stanice_kmh, nav))
-        zona_st = (stanice_xy, nav.zona_stanice_m, R_st)
+    if nav.zona_stanice_m > 0 and nav.rychlost_u_stanice_kmh > 0:
+        zona_st = ([body_xy[0], body_xy[-1]], nav.zona_stanice_m,
+                   min(Rmin, omezeni.polomer_pro_rychlost(nav.rychlost_u_stanice_kmh, nav)),
+                   lambda d: min(Rmin, omezeni.polomer_pro_rychlost(omezeni.rychlost_u_konce(d), nav)))
+    mezi_obl = 0.5 * nav.rychlost_kmh        # nejkratší přímá mezi oblouky [m]
     rezim = {"u_stanic": False}
 
     def fit(kor, zony=None, ref_xy=None, u_stanic=None):
         u = rezim["u_stanic"] if u_stanic is None else u_stanic
         return horizontal.fit_alignment(body_xy, je_stanice, [k.xy for k in kor], Rmin, Rpref, Lp=delky_nast,
                                         tol=tol, ds=10.0, zony=zony, ref_xy=ref_xy, rmin_useky=rmin_useky,
-                                        stanice_zona=zona_st if u else None)
+                                        stanice_zona=zona_st if u else None, mezi=mezi_obl)
 
     vrstvy_cache: dict = {}
 
@@ -275,7 +294,17 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                 varovani.append(f"{e}. Budovy nebyly staženy – vyhýbání se domům a počet demolic jsou jen přibližné "
                                 "(podle zástavby).")
 
+        hotove_varianty: dict[bytes, omezeni.Varianta] = {}
+
         def vyhodnot(o: horizontal.Alignment) -> omezeni.Varianta:
+            """Vyhodnocení osy; stejná osa (častá u zkoušek úseků se sníženou rychlostí) se nepočítá dvakrát."""
+            klic = o.xy.tobytes()
+            v = hotove_varianty.get(klic)
+            if v is None:
+                v = hotove_varianty[klic] = vyhodnot_osu(o)
+            return dc_replace(v, osa=o)
+
+        def vyhodnot_osu(o: horizontal.Alignment) -> omezeni.Varianta:
             """Niveleta + stavby + rozpočet + jízdní doba pro danou osu."""
             line = LineString(o.xy)
             s = o.s
@@ -322,8 +351,10 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                                      traction.limity_useku(body, o.body_s))
             nd = len(an.demolice_idx)
             cena_m = vertical.best_cost(h, nav, project.ceny, voda, bud, demol_mil, zast_os, st_vz, st_rez, st_len_arr) * f_soub
+            # hodnota času: průměr zastávkového vlaku a expresu – oblouk u mezilehlé stanice zastávkový vlak skoro
+            # nezdrží, ale expres ano
             J = (rozp.celkem_mil + project.vahy.penalizace_demolice_mil * project.vahy.budovy * nd
-                 + hod_casu * jizda.celkem_s / 60.0)
+                 + hod_casu * 0.5 * (jizda.celkem_s + jizda.express_s) / 60.0)
             return omezeni.Varianta(osa=o, cena_mil=rozp.celkem_mil, demolice=nd, J=J,
                                     jizdni_doba_s=jizda.celkem_s,
                                     data=dict(z_ter=z_ter, z_rail=z_rail, an=an, rozp=rozp, jizda=jizda,
@@ -385,8 +416,7 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
             if var_b_ev.J < var_a_ev.J - 1e-6:
                 vybrana, kor, cs, var_osa = var_b_ev, kor_b, cs_b, var_b
         if zona_st is not None:
-            prog(0.75, f"Zkouším menší oblouky do {nav.zona_stanice_m:.0f} m od stanic "
-                       f"(až {nav.rychlost_u_stanice_kmh:.0f} km/h) …")
+            prog(0.75, f"Zkouším menší oblouky do {nav.zona_stanice_m:.0f} m od koncových stanic …")
             kand = [("Obchvat měst", osa_a, kor_a, cs_a, var_a)]
             if osa_b is not None:
                 kand.append(("Tunel pod městem", osa_b, kor_b, cs_b, var_b))
@@ -395,18 +425,28 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
                 if len(o_st.xy) == len(o0.xy) and np.allclose(o_st.xy, o0.xy):
                     continue                      # u stanic nebylo co zlepšit
                 ev = vyhodnot(o_st)
-                porovnani_var.append((f"{nm} + menší oblouky u stanic", ev))
+                porovnani_var.append((f"{nm} + menší oblouky u konců trati", ev))
                 if ev.J < vybrana.J - 1e-6:
                     vybrana, kor, cs = ev, k_, c_
-                    var_osa = [w for w in v_ if not w.startswith("Oblouk u vrcholu")] + o_st.varovani
+                    var_osa = v_
                     rezim["u_stanic"] = True
+        # plynulost: odebrat oblouky, které skoro nic nepřinášejí
+        strom_b = priprav_strom_budov(kor)
+        o_hl = horizontal.vyhlad_osu(vybrana.osa, body_xy, objektiv_pro(cs, strom_b)[0])
+        if o_hl is not vybrana.osa:
+            ev = vyhodnot(o_hl)
+            if ev.J <= vybrana.J * 1.002:
+                n0, n1 = (sum(p.typ == "oblouk" for p in v.osa.prvky) for v in (vybrana, ev))
+                zpresneni_zprava.append(f"Vyhlazení osy: {n0} → {n1} oblouků, cena "
+                                        f"{ev.cena_mil - vybrana.cena_mil:+,.0f} mil. Kč".replace(",", " "))
+                porovnani_var = [(nm, ev if v is vybrana else v) for nm, v in porovnani_var]
+                vybrana = ev
         vybrana_varianta = vybrana               # pro tabulku variant (zpřesnění osy vytvoří nový objekt)
         r_zpres = project.koef.demolice_polomer_m
         f_obj = f_vh = None
         if zpresnit:
             prog(0.76, "Zpřesňuji osu kolem budov …")
             t_z = time.time()
-            strom_b = priprav_strom_budov(kor)
 
             def zkus_nas(nas: float):
                 r_n = project.koef.demolice_polomer_m * nas
@@ -449,11 +489,14 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
             def navrhni(zony, kor=kor, osa=osa):
                 return fit(kor, zony, osa.xy)
 
-            zpresni_cb = None
-            if zpresnit and f_obj is not None:
-                def zpresni_cb(o):
-                    return horizontal.zlepsi_osu(o, body_xy, f_obj, vhodne=f_vh,
-                                                 offsets=(-120.0, -40.0, 40.0, 120.0), sweeps=2)
+            f_hl = objektiv_pro(cs, strom_b)[0]
+
+            def zpresni_cb(o):
+                o = horizontal.vyhlad_osu(o, body_xy, f_hl)
+                if not zpresnit or f_obj is None:
+                    return o
+                return horizontal.zlepsi_osu(o, body_xy, f_obj, vhodne=f_vh,
+                                             offsets=(-120.0, -40.0, 40.0, 120.0), sweeps=2)
 
             var, useky_omez, protokol = omezeni.najdi_omezeni(
                 zaklad, [k.xy for k in kor], zaklad.data["cena_m"], res, nav, project.omezeni, navrhni, vyhodnot,
@@ -464,6 +507,29 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
     koridory = kor
     z_ter, z_rail, an, rozp, jizda = (var.data[k] for k in ("z_ter", "z_rail", "an", "rozp", "jizda"))
     useky_soubehu, sleva_soubehu = var.data["soubeh"], var.data["sleva"]
+
+    # oblouky pod návrhovou rychlost, které nejsou povolenou snížením (blízké body, ostrý úhel) – říct kde a na kolik
+    varovani = [w for w in varovani if not w.startswith("Oblouk u vrcholu")]
+    lim_v = np.full(len(osa.s), nav.rychlost_kmh)
+    for s0, s1, v in traction.limity_useku(body, osa.body_s):
+        lim_v[(osa.s >= s0) & (osa.s <= s1)] = v
+    for p in osa.prvky:
+        if p.typ != "oblouk" or p.R >= Rmin - 1:
+            continue
+        c = (p.s0 + p.s1) / 2
+        v_obl = np.sqrt(p.R * (nav.prevyseni_mm + nav.nedostatek_prevyseni_mm) / 11.8)
+        if (v_obl >= float(np.interp(c, osa.s, lim_v)) - 1 or any(u.s0 <= c <= u.s1 for u in useky_omez)
+                or v_obl >= omezeni.rychlost_u_konce(min(p.s1, osa.delka - p.s0)) - 5):
+            continue
+        k = int(np.argmin([abs(c - x) for x in osa.body_s]))
+        varovani.append(f"km {c / 1000:.1f} (u bodu „{body[k].nazev}“): oblouk má poloměr jen {p.R:.0f} m, vlak tu musí "
+                        f"zpomalit na {np.floor(v_obl / 5) * 5:.0f} km/h. Zadané body tu jsou příliš blízko sebe nebo v "
+                        "ostrém úhlu – posuňte je, nebo některý odeberte.")
+
+    for b, js, q in zip(body, je_stanice, body_xy):
+        vedle = float(np.hypot(*(osa.xy - q).T).min())
+        if not js and vedle > 10.0:
+            varovani.append(f"Průjezdní bod „{b.nazev}“ trať míjí o {vedle:.0f} m – přesný průjezd by vyžadoval prudký oblouk.")
 
     # kontrola dosažených výšek/hloubek pevně zadaných stanic a zastávek
     for i, b in enumerate(body):

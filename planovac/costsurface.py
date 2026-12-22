@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
+import shapely
 from rasterio.features import rasterize
 from scipy import ndimage
 
@@ -31,11 +32,30 @@ class CostSurface:
     soubeh: np.ndarray | None = None  # faktor ceny za souběh (1 = bez slevy)
 
 
+def _geojson(g) -> dict | None:
+    """GeoJSON polygonu / linie přímo z pole souřadnic (``__geo_interface__`` prochází body po jednom – pomalé)."""
+    if g.geom_type == "Polygon":
+        kruhy = [g.exterior, *g.interiors] if shapely.get_num_interior_rings(g) else [g.exterior]
+        return {"type": "Polygon", "coordinates": [shapely.get_coordinates(k).tolist() for k in kruhy]}
+    if g.geom_type == "LineString":
+        return {"type": "LineString", "coordinates": shapely.get_coordinates(g).tolist()}
+    return g.__geo_interface__
+
+
 def _rasterize(geoms, grid: Grid, value=1, dtype="uint8") -> np.ndarray:
-    shapes = [(g, value) for g in geoms if g is not None and not g.is_empty]
-    if not shapes:
+    g = np.array([x for x in geoms if x is not None], dtype=object)
+    if len(g):
+        # jen to, co leží v rastru, a bez detailů menších než zlomek buňky
+        x0, y0, x1, y1 = grid.bounds
+        b = shapely.bounds(g)
+        g = g[~shapely.is_empty(g) & (b[:, 2] >= x0) & (b[:, 0] <= x1) & (b[:, 3] >= y0) & (b[:, 1] <= y1)]
+    if not len(g):
         return np.zeros(grid.shape, dtype=dtype)
-    return rasterize(shapes, out_shape=grid.shape, transform=grid.transform, fill=0, dtype=dtype, all_touched=True)
+    z = shapely.simplify(g, grid.res / 8.0, preserve_topology=False)
+    ok = ~shapely.is_empty(z) & shapely.is_valid(z)
+    g = np.where(ok, z, g)
+    return rasterize([(_geojson(x), value) for x in g], out_shape=grid.shape, transform=grid.transform, fill=0,
+                     dtype=dtype, all_touched=True)
 
 
 def terrain_slope(dem: np.ndarray, res: float) -> np.ndarray:

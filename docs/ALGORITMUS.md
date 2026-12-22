@@ -12,10 +12,10 @@ body trasy ─► oblast ─► DEM + OSM ─► nákladová mapa ─► koridor
 ## 1. Oblast výpočtu
 Pro každý úsek mezi sousedními body se spočítá **elipsa** s ohnisky v těchto bodech a součtem vzdáleností
 `(1 + p) · d` (p = povolené prodloužení). Libovolná trasa, která by elipsu opustila, by byla delší než limit,
-takže se mimo elipsy vůbec nehledá. Oblast = obálka elips + okraj.
+takže se mimo elipsy vůbec nehledá. Oblast = obálka elips + okraj; data se ale stahují jen pro elipsy samotné.
 
 ## 2. Data
-- **Výškový model**: Copernicus DEM GLO-30 (dlaždice 1°×1°, ~30 m), převzorkovaný na zvolené rozlišení
+- **Výškový model**: Copernicus DEM GLO-30 (dlaždice 1°×1°, ~30 m; stahují se jen potřebné bloky 1024×1024), převzorkovaný na zvolené rozlišení
   (výchozí 50 m). Alternativně vlastní GeoTIFF (např. DMR 5G ČÚZK).
 - **OpenStreetMap** (Overpass API; záložně **Overture Maps** přes `planovac/zdroje.py`, čtení parquet po řádkových skupinách): zástavba (landuse), obce, vodní plochy a řeky, silnice I./II. třídy, dálnice,
   železnice, chráněná území a středy budov.
@@ -45,9 +45,19 @@ nepenalizují – trať do města se zastávkou vést má. Průjezdní body výj
 - Minimální poloměr **R_min = 11,8·V² / (D + I)** (200 km/h, D = 150 mm, I = 100 mm → 1 900 m),
   doporučený poloměr pro D = 100, I = 60 mm (→ 3 000 m).
 - Lomená čára se zjednoduší (Douglas–Peucker) na vrcholy. Zadané mezilehlé body se nahradí dvojicí vrcholů
-  ve směru osy, takže stanice leží **na přímé** (nástupiště).
+  před a za bodem, takže stanice leží **na přímé** (nástupiště). Směr přímé se volí tak, aby okolní oblouky byly co
+  nejplynulejší (min Σ δ/R), a **přepočítá se po každé změně sousedních vrcholů** – jinak by přímá mířila k vrcholu,
+  který už neexistuje, a za stanicí by vznikl prudký oblouk.
 - Do každého vrcholu se vloží kružnicový oblouk s co největším poloměrem (≤ doporučený), který se vejde mezi
   sousední oblouky. Pokud se nevejde ani R_min, odstraní se vrchol s nejmenší odchylkou a postup se opakuje.
+- Mezi oblouky zůstává přímá aspoň 0,5·V metrů. Co jeden oblouk z přímé nevyužije, dostane soused.
+- **Vyhlazení** (`vyhlad_osu`): oblouk, který skoro nic neušetří, se odebere; přijme se, jen když celkové hodnocení
+  nevzroste o víc než 0,2 %.
+- **Konce trati**: do 1 km od první a poslední stanice smí být menší oblouk, nikdy však takový, aby zpomalil
+  rozjíždějící se vlak (v = √(2·0,6·(d + 300 m))). U mezilehlých stanic platí vždy plný R_min.
+- **Průjezdní body** naklikané těsně za sebou smí osa minout až o 50 m, když by přesný průjezd vyžadoval oblouk pod
+  R_min (program to nahlásí). Stanic se to netýká.
+- Vyjde-li přesto oblouk pod R_min (body příliš blízko sebe), varování uvede kilometr, bod a rychlost.
 
 ## 6. Výškové řešení – niveleta (`vertical.py`)
 **Dynamické programování**: stav = (poloha po 25 m, výška nivelety v diskrétních hladinách). Mezi sousedními
