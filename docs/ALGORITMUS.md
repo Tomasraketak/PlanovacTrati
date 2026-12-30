@@ -44,13 +44,19 @@ nepenalizují – trať do města se zastávkou vést má. Průjezdní body výj
 3. **Limit prodloužení**: je-li cesta delší než `(1+p)·d`, přičte se ke každému metru Lagrangeův multiplikátor λ
    (tlak na kratší trasu) a bisekcí se najde nejmenší λ, při kterém je limit splněn.
 
-## 5. Směrové řešení (`horizontal.py`)
+## 5. Směrové řešení (`horizontal.py`, `stanice.py`)
 - Minimální poloměr **R_min = 11,8·V² / (D + I)** (200 km/h, D = 150 mm, I = 100 mm → 1 900 m),
   doporučený poloměr pro D = 100, I = 60 mm (→ 3 000 m).
-- Lomená čára se zjednoduší (Douglas–Peucker) na vrcholy. Zadané mezilehlé body se nahradí dvojicí vrcholů
-  před a za bodem, takže stanice leží **na přímé** (nástupiště). Směr přímé se volí tak, aby okolní oblouky byly co
-  nejplynulejší (min Σ δ/R), a **přepočítá se po každé změně sousedních vrcholů** – jinak by přímá mířila k vrcholu,
-  který už neexistuje, a za stanicí by vznikl prudký oblouk.
+- **Stanice a zastávky s pevnou osou** (`stanice.py`): pokud uživatel zadá natočení (`azimut_deg`) nebo oblouk
+  (`polomer_m`, `oblouk_smer` L/P podle rychlosti a ČSN 73 4959, min. R = 300 m, max. D = 110 mm u nástupiště),
+  vytvoří se pevný blok přímé nebo kružnicového oblouku v celé délce stanice (`delka_m`, výchozí předpisové
+  délky 200 m zastávka, 600–1 100 m stanice). Otevřené úseky mezi stanicemi se navazují pomocí pevných vodicích
+  vrcholů přesně tečně (C¹ spojitost na vjezdu i odjezdu) a ani lokální zpřesnění `zlepsi_osu` pevné stanice
+  neposouvá.
+- U klasických bodů bez pevného směru se lomená čára zjednoduší (Douglas–Peucker) na vrcholy. Zadané mezilehlé
+  body se nahradí dvojicí vrcholů před a za bodem, takže stanice leží **na přímé** (nástupiště). Směr přímé se
+  volí tak, aby okolní oblouky byly co nejplynulejší (min Σ δ/R), a **přepočítá se po každé změně sousedních
+  vrcholů** – jinak by přímá mířila k vrcholu, který už neexistuje, a za stanicí by vznikl prudký oblouk.
 - Do každého vrcholu se vloží kružnicový oblouk s co největším poloměrem (≤ doporučený), který se vejde mezi
   sousední oblouky. Pokud se nevejde ani R_min, odstraní se vrchol s nejmenší odchylkou a postup se opakuje.
 - Mezi oblouky zůstává přímá aspoň 0,5·V metrů. Co jeden oblouk z přímé nevyužije, dostane soused.

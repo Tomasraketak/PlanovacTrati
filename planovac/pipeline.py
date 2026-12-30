@@ -16,7 +16,7 @@ from shapely.ops import unary_union
 
 from . import paralelne
 from . import soubeh as soubeh_mod
-from . import corridor, costs, dem, horizontal, omezeni, osm as osm_mod, structures, synthetic, traction, vertical
+from . import corridor, costs, dem, horizontal, omezeni, osm as osm_mod, stanice as stanice_mod, structures, synthetic, traction, vertical
 from .config import TYP_STANICE, Project
 from .costsurface import CostSurface, build_cost_surfaces, siroka_mesta
 from .geo import CRS_METRIC, Grid, crs_popis, crs_pro_body, to_lonlat, to_xy
@@ -141,12 +141,22 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
     body_xy = [(float(x), float(y)) for x, y in zip(bx, by)]
     je_stanice = [b.je_stanice for b in body]
     stanice_xy = [p for p, js in zip(body_xy, je_stanice) if js]
+    stanice_geom = [stanice_mod.geometrie_stanice(b, body, i, nav, ds=10.0, crs=crs) if b.je_stanice else None
+                    for i, b in enumerate(body)]
+    ma_pevne_st = any(g is not None and g.pevna for g in stanice_geom)
     varovani: list[str] = []
     zpresneni_zprava: list[str] = []
 
     # ------------------------------------------------------------ oblast
     ratio = 1 + nav.max_prodlouzeni_pct / 100.0
-    xmin, ymin, xmax, ymax = _area_bounds(body_xy, ratio, vyp.okraj_km * 1000)
+    extra_okraj = max(vyp.okraj_km * 1000, 1500.0) if ma_pevne_st else vyp.okraj_km * 1000
+    xmin, ymin, xmax, ymax = _area_bounds(body_xy, ratio, extra_okraj)
+    for g in stanice_geom:
+        if g is not None and g.pevna:
+            xmin = min(xmin, float(g.xy[:, 0].min()) - 1000.0)
+            xmax = max(xmax, float(g.xy[:, 0].max()) + 1000.0)
+            ymin = min(ymin, float(g.xy[:, 1].min()) - 1000.0)
+            ymax = max(ymax, float(g.xy[:, 1].max()) + 1000.0)
     res = float(vyp.rozliseni_m)
     while (xmax - xmin) * (ymax - ymin) / res ** 2 > vyp.max_bunek_mil * 1e6:
         res *= 1.5
@@ -188,9 +198,8 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
     n_seg = len(body_xy) - 1
     n_vl = paralelne.pocet_vlaken(vyp.vlakna)
 
-    # parametry jednotlivých bodů: nástupiště, okruh bez penalizace zástavby, váha stanice v DP, podzemní zóny
-    delky_nast = [nav.delka_nastupiste_zastavky_m if b.je_zastavka else (nav.delka_nastupiste_m if b.je_stanice else 0.0)
-                  for b in body]
+    # parametry jednotlivých bodů: nástupiště/délka stanice, okruh bez penalizace zástavby, váha stanice v DP, podzemní zóny
+    delky_nast = [stanice_mod.delka_nastupiste_bodu(b, nav) for b in body]
     polomery = [nav.polomer_zastavky_m if b.je_zastavka else nav.polomer_stanice_m for b in body if b.je_stanice]
     vahy_st = [0.25 if b.je_zastavka else 1.0 for b in body]
     g_max = max(nav.max_sklon_promile / 1000.0, 0.005)
@@ -227,7 +236,15 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
 
         def jeden(k):
             prog(f0, f"Hledám koridor {popis}{body[k].nazev} → {body[k + 1].nazev} …")
-            return corridor.find_segment(cs.cost, grid, body_xy[k], body_xy[k + 1], nav.max_prodlouzeni_pct,
+            ga = stanice_geom[k] if (stanice_geom[k] is not None and stanice_geom[k].pevna) else None
+            gb = stanice_geom[k + 1] if (stanice_geom[k + 1] is not None and stanice_geom[k + 1].pevna) else None
+            a_pt = (float(ga.p_out[0]), float(ga.p_out[1])) if ga is not None else body_xy[k]
+            b_pt = (float(gb.p_in[0]), float(gb.p_in[1])) if gb is not None else body_xy[k + 1]
+            if float(np.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1])) < max(2.0 * res, 40.0):
+                xy_d = np.array([a_pt, b_pt], dtype=float)
+                L_d = float(np.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]))
+                return corridor.SegmentPath(xy_d, L_d, L_d, 0.0, L_d, True)
+            return corridor.find_segment(cs.cost, grid, a_pt, b_pt, nav.max_prodlouzeni_pct,
                                          progress=lambda m: prog(f0, m), prichytit=prichytit, map_fn=map_fn)
 
         if map_fn is not None and n_seg > 1:
@@ -257,7 +274,8 @@ def run_project(project: Project, progress: Progress | None = None) -> Result:
         u = rezim["u_stanic"] if u_stanic is None else u_stanic
         return horizontal.fit_alignment(body_xy, je_stanice, [k.xy for k in kor], Rmin, Rpref, Lp=delky_nast,
                                         tol=tol, ds=10.0, zony=zony, ref_xy=ref_xy, rmin_useky=rmin_useky,
-                                        stanice_zona=zona_st if u else None, mezi=mezi_obl)
+                                        stanice_zona=zona_st if u else None, mezi=mezi_obl,
+                                        stanice_geom=stanice_geom if ma_pevne_st else None)
 
     vrstvy_cache: dict = {}
 

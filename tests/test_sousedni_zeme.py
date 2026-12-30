@@ -290,7 +290,7 @@ def test_pipeline_a_exporty_v_sousednich_zemich(tmp_path, nazev, body, ocekavane
     line_coords = [
         c for f in gj["features"]
         if f["geometry"]["type"] == "LineString"
-        and not str(f["properties"].get("typ", "")).startswith(("souběh", "snížená"))
+        and not str(f["properties"].get("typ", "")).startswith(("souběh", "snížená", "stanice", "zastávka"))
         for c in f["geometry"]["coordinates"]
     ]
     assert line_coords

@@ -53,11 +53,36 @@ def vychozi_nazev(body: list[Bod], typ: str, obec: str = "") -> str:
     return f"Průjezdní bod {n}" + (f" (u {obec})" if obec else "")
 
 
-def pridej(body: list[Bod], lat: float, lon: float, typ: str, nazev: str | None = None,
-           obec: str = "") -> tuple[list[Bod], int]:
+def pridej(
+    body: list[Bod],
+    lat: float,
+    lon: float,
+    typ: str,
+    nazev: str | None = None,
+    obec: str = "",
+    *,
+    umisteni: str = UMISTENI_AUTO,
+    hloubka_m: float | None = None,
+    azimut_deg: float | None = None,
+    delka_m: float | None = None,
+    polomer_m: float | None = None,
+    oblouk_smer: str = "",
+) -> tuple[list[Bod], int]:
     """Vrátí nový seznam s přidaným bodem a jeho index."""
     i = nejlepsi_pozice(body, lat, lon)
-    novy = Bod(nazev or vychozi_nazev(body, typ, obec), round(lat, 5), round(lon, 5), typ)
+    je_st = typ in (TYP_STANICE, TYP_ZASTAVKA)
+    novy = Bod(
+        nazev or vychozi_nazev(body, typ, obec),
+        round(lat, 5),
+        round(lon, 5),
+        typ,
+        umisteni=umisteni if je_st else UMISTENI_AUTO,
+        hloubka_m=hloubka_m if je_st else None,
+        azimut_deg=(round(azimut_deg % 360.0, 1) if (je_st and azimut_deg is not None) else None),
+        delka_m=(float(delka_m) if (je_st and delka_m is not None and delka_m > 0) else None),
+        polomer_m=(float(polomer_m) if (je_st and polomer_m is not None and polomer_m > 0 and oblouk_smer in ("L", "P")) else None),
+        oblouk_smer=(oblouk_smer if (je_st and polomer_m is not None and polomer_m > 0 and oblouk_smer in ("L", "P")) else ""),
+    )
     out = list(body)
     out.insert(i, novy)
     return out, i
@@ -83,29 +108,52 @@ def prepni_typ(body: list[Bod], i: int, novy: str | None = None) -> list[Bod]:
     b = out[i]
     typ = novy or poradi[(poradi.index(b.typ) + 1) % len(poradi)]
     if typ == TYP_PRUJEZD:
-        out[i] = replace(b, typ=typ, umisteni=UMISTENI_AUTO, hloubka_m=None)
+        out[i] = replace(
+            b,
+            typ=typ,
+            umisteni=UMISTENI_AUTO,
+            hloubka_m=None,
+            azimut_deg=None,
+            delka_m=None,
+            polomer_m=None,
+            oblouk_smer="",
+        )
     else:
         out[i] = replace(b, typ=typ)
     return out
 
 
 def obrat_smer(body: list[Bod]) -> list[Bod]:
-    """Obrátí pořadí bodů a zachová limity rychlosti na správných geografických úsecích."""
+    """Obrátí pořadí bodů, zachová limity rychlosti a přetočí orientaci i směr oblouku stanic o 180°."""
     if len(body) < 2:
         return list(body)
     limity = [b.max_rychlost_kmh for b in body[:-1]]
     rev = list(reversed(body))
     rev_lim = list(reversed(limity)) + [None]
-    return [replace(b, max_rychlost_kmh=lim) for b, lim in zip(rev, rev_lim)]
+    out = []
+    for b, lim in zip(rev, rev_lim):
+        novy_az = round((b.azimut_deg + 180.0) % 360.0, 1) if b.azimut_deg is not None else None
+        novy_smer = "P" if b.oblouk_smer == "L" else ("L" if b.oblouk_smer == "P" else "")
+        out.append(replace(b, max_rychlost_kmh=lim, azimut_deg=novy_az, oblouk_smer=novy_smer))
+    return out
 
 
-def nejblizsi_bod(body: list[Bod], lat: float, lon: float, max_m: float = 3000.0) -> int | None:
-    """Index bodu nejblíž kliknutí (pro výběr klikem na značku), nebo None."""
+def nejblizsi_bod(body: list[Bod], lat: float, lon: float, max_m: float = 3000.0, navrh=None) -> int | None:
+    """Index bodu nejblíž kliknutí (včetně kliknutí na linii stanice/zastávky), nebo None."""
     if not body:
         return None
     crs = crs_pro_body([b.lon for b in body] + [lon], [b.lat for b in body] + [lat])
     p = np.array(to_xy(lon, lat, crs=crs))
-    d = [np.hypot(*(p - _xy(b, crs))) for b in body]
+    from .stanice import geometrie_stanice
+
+    d = []
+    for idx, b in enumerate(body):
+        dist = float(np.hypot(*(p - _xy(b, crs))))
+        if b.je_stanice and navrh is not None:
+            g = geometrie_stanice(b, body, idx, navrh, pro_vizualizaci=True, ds=25.0, crs=crs)
+            if g is not None and len(g.xy):
+                dist = min(dist, float(np.min(np.hypot(g.xy[:, 0] - p[0], g.xy[:, 1] - p[1]))))
+        d.append(dist)
     i = int(np.argmin(d))
     return i if d[i] <= max_m else None
 

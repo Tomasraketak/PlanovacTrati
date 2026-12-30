@@ -69,19 +69,31 @@ a **tunel** (pod zástavbou, dražší). Rozhoduje součet *cena + penalizace de
 (výchozí 500 mil. Kč za minutu). Tunel se zvažuje jen pod dostatečně velkou zástavbou (≥ 800 m) – kratší nevyjde
 kvůli rampám při daném sklonu. Orientační doba výstavby tunelu se jen zobrazí, do rozhodování nevstupuje.
 
-### 🚏 Zastávky, podzemní a vyvýšené stanice
-- **Zastávka** je malá stanice (kratší nástupiště, levnější) – typicky ji obsluhují jen zastávkové vlaky;
-  rychlík a expres v ní nestaví (nastavuje se v *Linky*).
-- U každé **stanice i zastávky** lze v panelu vybraného bodu (po kliknutí na značku v mapě) nebo přímo v tabulce
-  bodů nastavit **výškové umístění**:
+### 🚏 Stanice a zastávky jako reálné linie/oblouky, hloubka a výška
+- **Stanice** a **zastávky** se v mapě zadání i výsledku zobrazují jako **reálné čáry nebo mírné oblouky**
+  v jejich skutečné délce podle předpisů (ČSN 73 4959, ČSN 73 6360, TSI INF, dohoda AGC):
+  - **Stanice**: automaticky podle typu trati – 800 m pro osobní/VRT trať (nástupiště 400 m + zhlaví),
+    1 100 m pro smíšenou trať (užitečná délka 740 m dle TSI F1 + zhlaví), 600 m pro regionální stanici
+    (případně 400 m jen nástupiště nebo vlastní délka 50–2 500 m).
+  - **Zastávka**: bez zhlaví, standardně 200 m (ČSN 73 4959 / TSI P5; předvolby 140 / 200 / 250 / 300 m).
+- **Pokládání a natočení**:
+  - V režimu **🎯 2 kliky (střed → směr)** 1. klik umístí střed stanice/zastávky (kruh ukáže její skutečnou délku)
+    a 2. klik určí přesný azimut osy ve směru jízdy (▲).
+  - Po vybrání stanice/zastávky lze kdykoli jemně doladit azimut (`−15° / −5° / +5° / +15° / ⇅ 180°`),
+    natočit klikem do mapy (`🧭`), nebo přepnout na **automatický směr** podle trasy.
+- **Mírný oblouk podle rychlosti**: lze zvolit přímou osu nebo oblouk vlevo (`L`) / vpravo (`P`) s poloměrem
+  vypočteným podle zvolené průjezdné rychlosti (dle ČSN 73 4959: absolutní minimum R ≥ 300 m, u nástupišť
+  max. převýšení 110 mm). Trať se na vjezd i odjezd stanice napojuje tečně bez zalomení a trakční výpočet
+  automaticky zohlední dovolenou rychlost v oblouku.
+- **Hloubka pod terénem / výška nad terénem**: lze nastavit přímo při pokládání i v panelu vybrané stanice/zastávky
+  nebo v tabulce bodů:
   - **Automaticky** (`auto`) – výškové řešení rozhodne podle ceny (smí zahloubit až do globálního limitu, výchozích 15 m),
   - **Povrchová** – koleje zůstanou v úrovni terénu (±0 m),
-  - **⬇️ Podzemní** – zadáte hloubku pod terénem (3–150 m; v posuvníku 5–80 m, v tabulce až 150 m). Při hloubce
-    ≥ 12 m (nastavitelné v *Koeficienty*) se stanice řeší jako **ražená podzemní** (0 demolic na povrchu) a koridor
-    se nemusí vyhýbat povrchovým budovám nad ní; mělčí stanice se řeší jako **hloubená**,
-  - **⬆️ Vyvýšená** – stanice/zastávka na estakádě v zadané výšce nad terénem (4–50 m).
-- V mapě jsou podzemní stanice označeny **fialově s přerušovaným okrajem**, vyvýšené **oranžově**. Na kartě
-  *📈 Profil a rychlost* najdete i přehlednou tabulku zadaných a dosažených hloubek všech stanic.
+  - **⬇️ Podzemní** – libovolná hloubka **3–150 m pod terénem**. Při hloubce ≥ 12 m se stanice řeší jako
+    **ražená podzemní** (0 demolic na povrchu), mělčí jako **hloubená**,
+  - **⬆️ Vyvýšená** – stanice/zastávka na estakádě ve výšce **3–80 m nad terénem**.
+- V mapě jsou podzemní stanice označeny **fialově přerušovaně**, vyvýšené **oranžově**. Na kartě
+  *📈 Profil a rychlost* najdete přehlednou tabulku délek, směrů, oblouků a skutečných hloubek všech stanic.
 - Body trasy lze také **importovat ze souboru GPX / KML** (např. export z Mapy.cz).
 
 ### 🛤️ Souběh se stávající tratí a silnicí

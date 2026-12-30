@@ -124,6 +124,17 @@ def _init_state():
     ss.setdefault("snimky_variant", [])
     ss.setdefault("auto_porovnani", True)
     ss.setdefault("posledni_ulozene_id", None)
+    ss.setdefault("natocit_klikem", False)
+    ss.setdefault("pokladani_stred", None)
+    ss.setdefault("pokl_2kliky", True)
+    ss.setdefault("pokl_delka_rezim", "auto")
+    ss.setdefault("pokl_delka_vlastni", 800.0)
+    ss.setdefault("pokl_tvar", "")
+    ss.setdefault("pokl_rychlost", 160.0)
+    ss.setdefault("pokl_polomer_m", 1450.0)
+    ss.setdefault("pokl_umisteni", UMISTENI_AUTO)
+    ss.setdefault("pokl_hloubka_m", VYCHOZI_HLOUBKA_PODZEMNI_M)
+    ss.setdefault("pokl_vyska_m", VYCHOZI_VYSKA_VYVYSENA_M)
 
 
 def _set_project(p: Project):
@@ -131,6 +142,8 @@ def _set_project(p: Project):
     st.session_state.vysledek = None
     st.session_state.vybrany = None
     st.session_state.presun = False
+    st.session_state.natocit_klikem = False
+    st.session_state.pokladani_stred = None
     st.session_state.body_ver += 1
     st.session_state.widget_ver += 1
     _vycentruj_mapu(p.body)
@@ -726,13 +739,16 @@ karta = _vyber or KARTY[0]
 # ========================================================================= tab: zadání
 
 if karta == KARTY[0]:
-    from planovac import body as body_mod
+    from planovac import body as body_mod, stanice as stanice_mod
+    from planovac.geo import xy_array_to_latlon
 
     ss = st.session_state
     ss.setdefault("rezim", "🚉 Stanice")
     ss.setdefault("vybrany", None)
     ss.setdefault("historie", [])
     ss.setdefault("presun", False)
+    ss.setdefault("natocit_klikem", False)
+    ss.setdefault("pokladani_stred", None)
     ss.setdefault("klik_id", None)
     ss.setdefault("objekt_id", None)
 
@@ -741,6 +757,8 @@ if karta == KARTY[0]:
         ss.historie = (ss.historie + [copy.deepcopy(P.body)])[-30:]
         P.body = nove
         ss.vybrany = vybrany if (vybrany is not None and 0 <= vybrany < len(nove)) else None
+        ss.natocit_klikem = False
+        ss.pokladani_stred = None
         ss.body_ver += 1
         if vycentrovat:
             _vycentruj_mapu(nove)
@@ -776,15 +794,19 @@ if karta == KARTY[0]:
                 ["🚉 Stanice", "🚏 Zastávka", "◆ Průjezdní bod", "✋ Vybrat bod"],
                 default=ss.rezim,
                 key=f"rezim_{ss.body_ver}",
-                help="🚉 stanice (zastaví vlaky podle linky) · 🚏 malá zastávka (kratší nástupiště, levnější) · "
-                     "◆ průjezdní bod (trať jím povede, vlak nezastaví) · ✋ klikem na značku bod vyberete "
-                     "a nastavíte např. podzemní polohu a hloubku",
+                help="🚉 stanice (čára/oblouk o reálné délce dle předpisů) · 🚏 zastávka (kratší nástupiště) · "
+                     "◆ průjezdní bod (trať jím povede, vlak nezastaví) · ✋ klikem na stanici/bod ji vyberete",
             )
-            ss.rezim = rezim or ss.rezim
+            if rezim and rezim != ss.rezim:
+                ss.rezim = rezim
+                ss.pokladani_stred = None
+                ss.natocit_klikem = False
         with c2:
             if st.button("↩️ Zpět", width="stretch", disabled=not ss.historie, help="Vrátit poslední změnu bodů"):
                 P.body = ss.historie.pop()
                 ss.vybrany = None
+                ss.pokladani_stred = None
+                ss.natocit_klikem = False
                 ss.body_ver += 1
                 st.rerun()
         with c3:
@@ -810,10 +832,191 @@ if karta == KARTY[0]:
                 ss.mapa_ver += 1
                 st.rerun()
 
+        # Parametry pokládání nové stanice / zastávky (délka dle předpisů, zakřivení dle rychlosti, výška/hloubka)
+        pokl_typ = (TYP_STANICE if ss.rezim.startswith("🚉") else TYP_ZASTAVKA if ss.rezim.startswith("🚏") else None)
+        pokl_delka_ef = None
+        pokl_polomer_ef = None
+        pokl_smer_ef = ""
+        pokl_um_ef = UMISTENI_AUTO
+        pokl_hl_ef = None
+
+        if pokl_typ is not None:
+            predpisy = (stanice_mod.PREDPIS_DELKY_STANICE if pokl_typ == TYP_STANICE
+                        else stanice_mod.PREDPIS_DELKY_ZASTAVKA)
+            delka_auto = stanice_mod.predpisova_delka_m(pokl_typ, P.navrh)
+            popis_auto = stanice_mod.popis_predpisove_delky(pokl_typ, P.navrh)
+            with st.expander(
+                f"📐 Nastavení pokládané {'stanice' if pokl_typ == TYP_STANICE else 'zastávky'} "
+                f"(čára / oblouk, délka, výška/hloubka)",
+                expanded=True,
+            ):
+                p1, p2 = st.columns([1.35, 1.65])
+                with p1:
+                    zpusob = st.radio(
+                        "Způsob položení",
+                        ["🎯 2 kliky (střed → směr)", "⚡ 1 klik (auto směr)"],
+                        index=0 if ss.pokl_2kliky else 1,
+                        horizontal=True,
+                        key="pokl_zpusob_radio",
+                        help="2 kliky: 1. klik umístí střed stanice, 2. klik určí natočení osy ve směru jízdy.",
+                    )
+                    ss.pokl_2kliky = zpusob.startswith("🎯")
+                with p2:
+                    moznosti_dl = ["auto"] + [k for k, _, _, _ in predpisy] + ["vlastni"]
+                    popisy_dl = {"auto": f"Podle předpisu ({delka_auto:.0f} m)", "vlastni": "Vlastní délka [m]"}
+                    for k, pop, _, _ in predpisy:
+                        popisy_dl[k] = pop
+                    akt_dl = ss.pokl_delka_rezim if ss.pokl_delka_rezim in moznosti_dl else "auto"
+                    vyb_dl = st.selectbox(
+                        "Délka dle předpisů",
+                        moznosti_dl,
+                        index=moznosti_dl.index(akt_dl),
+                        format_func=popisy_dl.get,
+                        key=f"pokl_dl_sel_{pokl_typ}",
+                        help=f"Automatická délka: {popis_auto}",
+                    )
+                    ss.pokl_delka_rezim = vyb_dl
+                    if vyb_dl == "auto":
+                        pokl_delka_ef = None
+                    elif vyb_dl == "vlastni":
+                        vychozi_v = float(np.clip(ss.pokl_delka_vlastni or delka_auto, 50.0, 2500.0))
+                        ss.pokl_delka_vlastni = float(st.number_input(
+                            "Vlastní délka [m]", min_value=50.0, max_value=2500.0, value=vychozi_v, step=25.0,
+                            key=f"pokl_dl_num_{pokl_typ}",
+                        ))
+                        pokl_delka_ef = ss.pokl_delka_vlastni
+                    else:
+                        pokl_delka_ef = next(d for k, _, d, _ in predpisy if k == vyb_dl)
+
+                q1, q2 = st.columns([1.35, 1.65])
+                with q1:
+                    tvar_map = {"": "Přímá", "L": "↶ Oblouk vlevo", "P": "↷ Oblouk vpravo"}
+                    tvar_list = ["", "L", "P"]
+                    tvar_sel = st.selectbox(
+                        "Tvar osy stanice / zastávky",
+                        tvar_list,
+                        index=tvar_list.index(ss.pokl_tvar) if ss.pokl_tvar in tvar_list else 0,
+                        format_func=tvar_map.get,
+                        key="pokl_tvar_sel",
+                        help="Mírný oblouk dle ČSN 73 4959 (min. R = 300 m, u nástupišť max. převýšení 110 mm).",
+                    )
+                    ss.pokl_tvar = tvar_sel
+                    if tvar_sel in ("L", "P"):
+                        v_max_p = float(max(P.navrh.rychlost_kmh, 80.0))
+                        v_init = float(np.clip(ss.pokl_rychlost, 40.0, v_max_p))
+                        v_st = float(st.slider(
+                            "Průjezdná rychlost pro poloměr [km/h]",
+                            min_value=40.0,
+                            max_value=v_max_p,
+                            value=v_init,
+                            step=10.0,
+                            format="%.0f km/h",
+                            key="pokl_rychlost_sl",
+                        ))
+                        if abs(v_st - ss.pokl_rychlost) > 1e-6:
+                            ss.pokl_rychlost = v_st
+                            ss.pokl_polomer_m = stanice_mod.min_polomer_stanice(v_st, P.navrh)
+                            ss["pokl_polomer_num"] = ss.pokl_polomer_m
+                        r_min_st = stanice_mod.min_polomer_stanice(v_st, P.navrh)
+                        r_dop_st = stanice_mod.doporuceny_polomer_stanice(v_st, P.navrh)
+                        r_val = float(np.clip(ss.pokl_polomer_m or r_min_st, 300.0, 50000.0))
+                        ss.pokl_polomer_m = float(st.number_input(
+                            "Poloměr oblouku R [m]",
+                            min_value=300.0,
+                            max_value=50000.0,
+                            value=r_val,
+                            step=50.0,
+                            key="pokl_polomer_num",
+                        ))
+                        v_max_r = stanice_mod.max_rychlost_v_oblouku_stanice(ss.pokl_polomer_m, P.navrh)
+                        st.caption(
+                            f"Min. R pro {v_st:.0f} km/h: **{r_min_st:,.0f} m**, doporučený **{r_dop_st:,.0f} m** "
+                            f"· zvolený oblouk dovolí **{v_max_r:.0f} km/h**".replace(",", " ")
+                        )
+                        pokl_polomer_ef = ss.pokl_polomer_m
+                        pokl_smer_ef = tvar_sel
+                with q2:
+                    um_popis_p = {
+                        UMISTENI_AUTO: "Automaticky",
+                        UMISTENI_POVRCH: "Povrchová (0 m)",
+                        UMISTENI_PODZEMNI: "⬇️ Podzemní (pod terénem)",
+                        UMISTENI_VYVYSENA: "⬆️ Vyvýšená (nad terénem)",
+                    }
+                    um_sel = st.selectbox(
+                        "Výška / hloubka vůči terénu",
+                        list(UMISTENI_TYPY),
+                        index=list(UMISTENI_TYPY).index(ss.pokl_umisteni) if ss.pokl_umisteni in UMISTENI_TYPY else 0,
+                        format_func=um_popis_p.get,
+                        key="pokl_um_sel",
+                    )
+                    ss.pokl_umisteni = um_sel
+                    pokl_um_ef = um_sel
+                    if um_sel == UMISTENI_PODZEMNI:
+                        ss.pokl_hloubka_m = float(st.slider(
+                            "Hloubka pod terénem [m]",
+                            min_value=3.0,
+                            max_value=150.0,
+                            value=float(np.clip(ss.pokl_hloubka_m, 3.0, 150.0)),
+                            step=1.0,
+                            format="−%.0f m",
+                            key="pokl_hl_sl",
+                        ))
+                        pokl_hl_ef = ss.pokl_hloubka_m
+                        typ_p = "ražená podzemní" if pokl_hl_ef >= P.navrh.hloubka_tunelu_pod_mestem_m else "hloubená"
+                        st.caption(f"⬇️ Koleje **−{pokl_hl_ef:.0f} m pod terénem** ({typ_p}).")
+                    elif um_sel == UMISTENI_VYVYSENA:
+                        ss.pokl_vyska_m = float(st.slider(
+                            "Výška nad terénem [m]",
+                            min_value=3.0,
+                            max_value=80.0,
+                            value=float(np.clip(ss.pokl_vyska_m, 3.0, 80.0)),
+                            step=1.0,
+                            format="+%.0f m",
+                            key="pokl_vy_sl",
+                        ))
+                        pokl_hl_ef = ss.pokl_vyska_m
+                        st.caption(f"⬆️ Koleje **+{pokl_hl_ef:.0f} m nad terénem** (na estakádě).")
+                    else:
+                        pokl_hl_ef = None
+
+        # Informační lišta aktuální akce v mapě
         if ss.presun and ss.vybrany is not None and ss.vybrany < len(P.body):
-            st.info(f"📍 Klikněte do mapy na nové místo pro bod **{P.body[ss.vybrany].nazev}**.")
+            b_ac1, b_ac2 = st.columns([4, 1])
+            b_ac1.info(f"📍 Klikněte do mapy na nové místo pro bod **{P.body[ss.vybrany].nazev}**.")
+            if b_ac2.button("✖ Zrušit", key="zrus_presun", width="stretch"):
+                ss.presun = False
+                st.rerun()
+        elif ss.natocit_klikem and ss.vybrany is not None and ss.vybrany < len(P.body):
+            b_ac1, b_ac2 = st.columns([4, 1])
+            b_ac1.info(f"🧭 Klikněte do mapy ve směru osy (odjezdu) pro **{P.body[ss.vybrany].nazev}**.")
+            if b_ac2.button("✖ Zrušit", key="zrus_natoc", width="stretch"):
+                ss.natocit_klikem = False
+                st.rerun()
+        elif ss.pokladani_stred is not None:
+            lat0, lon0, typ0 = ss.pokladani_stred
+            b_ac1, b_ac2, b_ac3 = st.columns([3.0, 1.3, 0.9])
+            b_ac1.info(f"🧭 **2. klik v mapě** určí natočení {'stanice' if typ0 == TYP_STANICE else 'zastávky'} "
+                       f"(kruh ukazuje její skutečnou délku).")
+            if b_ac2.button("Auto směr", key="pokl_auto_btn", width="stretch",
+                            help="Položit rovnou s automatickým natočením podél trasy"):
+                from planovac.osm import nejblizsi_obec
+
+                with st.spinner("Přidávám bod …"):
+                    obec = nejblizsi_obec(lat0, lon0)
+                nove, i_new = body_mod.pridej(
+                    P.body, lat0, lon0, typ0, obec=obec,
+                    umisteni=pokl_um_ef, hloubka_m=pokl_hl_ef,
+                    azimut_deg=None, delka_m=pokl_delka_ef,
+                    polomer_m=pokl_polomer_ef, oblouk_smer=pokl_smer_ef,
+                )
+                zmen_body(nove, i_new)
+            if b_ac3.button("✖ Zrušit", key="zrus_pokl", width="stretch"):
+                ss.pokladani_stred = None
+                st.rerun()
         elif ss.rezim.startswith("✋"):
-            st.caption("Klikněte na značku bodu v mapě – vpravo upravíte název, typ, podzemní hloubku či limit rychlosti.")
+            st.caption("Klikněte na značku nebo čáru stanice v mapě – vpravo upravíte délku, natočení, oblouk i hloubku/výšku.")
+        elif pokl_typ is not None and ss.pokl_2kliky:
+            st.caption("1. klik do mapy = střed stanice/zastávky, 2. klik = směr natočení osy (čára se vykreslí ve skutečné délce).")
         else:
             st.caption("Každý klik do mapy přidá bod (přiblížení mapy zůstane zachováno). Program bod sám zařadí "
                        "do pořadí a pojmenuje podle nejbližší obce (funguje v ČR i sousedních zemích).")
@@ -834,14 +1037,32 @@ if karta == KARTY[0]:
         if len(P.body) >= 2:
             folium.PolyLine([[b.lat, b.lon] for b in P.body], color="#555", weight=2, dash_array="8 8").add_to(fg)
         if R is not None and R.project.body == P.body:
-            from planovac.geo import xy_array_to_latlon
-
             folium.PolyLine(xy_array_to_latlon(R.osa.xy[::5], crs=getattr(R.grid, "crs", CRS_METRIC)),
                             color="#c0392b", weight=4, tooltip="navržená trať").add_to(fg)
+
+        # Náhled 1. kliku při dvoukrokovém pokládání stanice/zastávky
+        if ss.pokladani_stred is not None:
+            lat0, lon0, typ0 = ss.pokladani_stred
+            dl_prev = pokl_delka_ef or stanice_mod.predpisova_delka_m(typ0, P.navrh)
+            folium.Circle(
+                [lat0, lon0],
+                radius=dl_prev / 2.0,
+                color="#e74c3c",
+                weight=2,
+                dash_array="6 6",
+                fill=True,
+                fill_color="#e74c3c",
+                fill_opacity=0.08,
+                tooltip=f"Střed nové {'stanice' if typ0 == TYP_STANICE else 'zastávky'} (délka {dl_prev:.0f} m) – klikněte pro směr",
+            ).add_to(fg)
+            folium.CircleMarker(
+                [lat0, lon0], radius=7, color="#fff", weight=2, fill=True, fill_color="#e74c3c", fill_opacity=1.0,
+            ).add_to(fg)
+        crs_v = crs_pro_body([x.lon for x in P.body], [x.lat for x in P.body]) if P.body else CRS_METRIC
         for i, b in enumerate(P.body, 1):
             vybran = ss.vybrany == i - 1
             okraj = "#e74c3c" if vybran else "#fff"
-            vel = 32 if vybran else 26
+            vel = 30 if vybran else 24
             border_style = "dashed" if b.je_podzemni else "solid"
             if b.je_zastavka:
                 bg = "#6c3483" if b.je_podzemni else ("#d35400" if b.je_vyvysena else "#27ae60")
@@ -854,18 +1075,54 @@ if karta == KARTY[0]:
                         f"line-height:{vel - 4}px")
                 obsah = str(i)
             else:
-                tvar = (f"background:#f39c12;width:{vel - 4}px;height:{vel - 4}px;transform:rotate(45deg);"
+                bg = "#f39c12"
+                tvar = (f"background:{bg};width:{vel - 4}px;height:{vel - 4}px;transform:rotate(45deg);"
                         f"line-height:{vel - 8}px")
                 obsah = f'<span style="display:inline-block;transform:rotate(-45deg)">{i}</span>'
+
             um_tip = f" · {b.popis_umisteni()}" if b.je_stanice and b.umisteni != UMISTENI_AUTO else ""
+            geom_tip = ""
+            if b.je_stanice:
+                g = stanice_mod.geometrie_stanice(b, P.body, i - 1, P.navrh, pro_vizualizaci=True, ds=15.0, crs=crs_v)
+                if g is not None:
+                    ll_st = xy_array_to_latlon(g.xy, crs=crs_v)
+                    geom_tip = f" · {g.delka_m:.0f} m ({b.popis_geometrie()})"
+                    halo_col = "#e74c3c" if vybran else "#ffffff"
+                    folium.PolyLine(
+                        ll_st, color=halo_col, weight=13 if vybran else 10, opacity=0.9,
+                    ).add_to(fg)
+                    folium.PolyLine(
+                        ll_st,
+                        color=bg,
+                        weight=7 if b.typ == TYP_STANICE else 6,
+                        opacity=0.95,
+                        dash_array="10 6" if b.je_podzemni else None,
+                        tooltip=f"{i}. {b.nazev} – {b.typ}{geom_tip}{um_tip}",
+                    ).add_to(fg)
+                    # začátek (vjezd) a směrová šipka konce (odjezd)
+                    folium.CircleMarker(
+                        ll_st[0], radius=4, color="#fff", weight=1.5, fill=True, fill_color=bg, fill_opacity=1.0,
+                    ).add_to(fg)
+                    az_out = stanice_mod.azimut_z_vektoru(float(g.t_out[0]), float(g.t_out[1]))
+                    folium.Marker(
+                        ll_st[-1],
+                        icon=folium.DivIcon(
+                            icon_size=(16, 16),
+                            icon_anchor=(8, 8),
+                            html=f'<div style="width:16px;height:16px;line-height:16px;text-align:center;'
+                                 f'color:{bg};font-size:14px;text-shadow:0 0 2px #fff,0 0 3px #fff;'
+                                 f'transform:rotate({az_out:.0f}deg)">▲</div>',
+                        ),
+                    ).add_to(fg)
+
             folium.Marker(
                 [b.lat, b.lon],
-                tooltip=f"{i}. {b.nazev} – {b.typ}{um_tip}",
+                tooltip=f"{i}. {b.nazev} – {b.typ}{geom_tip}{um_tip}",
                 icon=folium.DivIcon(
                     icon_size=(vel, vel),
                     icon_anchor=(vel // 2, vel // 2),
                     html=f'<div style="{tvar};color:#fff;border:3px {border_style} {okraj};text-align:center;'
-                         f'font:700 13px system-ui;box-shadow:0 1px 5px rgba(0,0,0,.55);cursor:pointer">{obsah}</div>',
+                         f'font:700 12px system-ui;box-shadow:0 1px 5px rgba(0,0,0,.55);cursor:pointer">{obsah}</div>',
                 ),
             ).add_to(fg)
 
@@ -878,8 +1135,8 @@ if karta == KARTY[0]:
             key=f"mapa_vstup_{ss.mapa_ver}",
         )
         st.markdown(
-            '<span class="small-note">🔵 stanice · 🟩 zastávka · 🟣 podzemní (přerušovaný okraj) · '
-            '🟠 vyvýšená · 🔶 průjezdní bod · červeně navržená trať</span>',
+            '<span class="small-note">🔵 stanice (čára/oblouk dle předpisů) · 🟩 zastávka · 🟣 podzemní (přerušovaně) · '
+            '🟠 vyvýšená · 🔶 průjezdní bod · ▲ směr jízdy · červeně navržená trať</span>',
             unsafe_allow_html=True,
         )
 
@@ -888,33 +1145,73 @@ if karta == KARTY[0]:
         klik = out.get("last_clicked")
         oid = (round(objekt["lat"], 6), round(objekt["lng"], 6)) if objekt else None
         kid = (round(klik["lat"], 6), round(klik["lng"], 6)) if klik else None
-        if oid and oid != ss.objekt_id:
+        ceka_smer_nebo_presun = bool(ss.presun or ss.natocit_klikem or ss.pokladani_stred is not None)
+
+        if oid and oid != ss.objekt_id and not ceka_smer_nebo_presun:
             ss.objekt_id = oid
             if kid:
                 ss.klik_id = kid          # klik na značku zároveň neaktivuje přidání nového bodu
-            i_hit = body_mod.nejblizsi_bod(P.body, *oid, max_m=1500)
+            i_hit = body_mod.nejblizsi_bod(P.body, *oid, max_m=1500, navrh=P.navrh)
             if i_hit is not None:
-                ss.vybrany, ss.presun = i_hit, False
+                ss.vybrany, ss.presun, ss.natocit_klikem = i_hit, False, False
                 ss.rezim = "✋ Vybrat bod"
                 ss.body_ver += 1
                 st.rerun()
         elif kid and kid != ss.klik_id:
             ss.klik_id = kid
+            if oid:
+                ss.objekt_id = oid
             lat, lon = kid
             if ss.presun and ss.vybrany is not None and ss.vybrany < len(P.body):
                 nove = list(P.body)
                 nove[ss.vybrany] = dc_replace(nove[ss.vybrany], lat=round(lat, 5), lon=round(lon, 5))
                 ss.presun = False
                 zmen_body(nove, ss.vybrany)
+            elif ss.natocit_klikem and ss.vybrany is not None and ss.vybrany < len(P.body):
+                b_cur = P.body[ss.vybrany]
+                az_new = round(stanice_mod.azimut_z_bodu(b_cur.lat, b_cur.lon, lat, lon, crs=crs_v), 1)
+                nove = list(P.body)
+                nove[ss.vybrany] = dc_replace(b_cur, azimut_deg=az_new)
+                ss.natocit_klikem = False
+                zmen_body(nove, ss.vybrany)
+            elif ss.pokladani_stred is not None:
+                lat0, lon0, typ0 = ss.pokladani_stred
+                crs_2k = crs_pro_body([lon0, lon], [lat0, lat])
+                x0, y0 = to_xy(lon0, lat0, crs=crs_2k)
+                x1, y1 = to_xy(lon, lat, crs=crs_2k)
+                az_new = round(stanice_mod.azimut_z_vektoru(float(x1 - x0), float(y1 - y0)), 1) if np.hypot(x1 - x0, y1 - y0) >= 5.0 else None
+                from planovac.osm import nejblizsi_obec
+
+                with st.spinner("Přidávám stanici / zastávku …"):
+                    obec = nejblizsi_obec(lat0, lon0)
+                nove, i_new = body_mod.pridej(
+                    P.body, lat0, lon0, typ0, obec=obec,
+                    umisteni=pokl_um_ef, hloubka_m=pokl_hl_ef,
+                    azimut_deg=az_new, delka_m=pokl_delka_ef,
+                    polomer_m=pokl_polomer_ef, oblouk_smer=pokl_smer_ef,
+                )
+                zmen_body(nove, i_new)
             elif not ss.rezim.startswith("✋"):
                 typ = (TYP_STANICE if ss.rezim.startswith("🚉") else TYP_ZASTAVKA if ss.rezim.startswith("🚏")
                        else TYP_PRUJEZD)
-                from planovac.osm import nejblizsi_obec
+                if typ in (TYP_STANICE, TYP_ZASTAVKA) and ss.pokl_2kliky:
+                    ss.pokladani_stred = (round(lat, 5), round(lon, 5), typ)
+                    st.rerun()
+                else:
+                    from planovac.osm import nejblizsi_obec
 
-                with st.spinner("Přidávám bod …"):
-                    obec = nejblizsi_obec(lat, lon)
-                nove, i_new = body_mod.pridej(P.body, lat, lon, typ, obec=obec)
-                zmen_body(nove, i_new)
+                    with st.spinner("Přidávám bod …"):
+                        obec = nejblizsi_obec(lat, lon)
+                    nove, i_new = body_mod.pridej(
+                        P.body, lat, lon, typ, obec=obec,
+                        umisteni=pokl_um_ef if typ != TYP_PRUJEZD else UMISTENI_AUTO,
+                        hloubka_m=pokl_hl_ef if typ != TYP_PRUJEZD else None,
+                        azimut_deg=None,
+                        delka_m=pokl_delka_ef if typ != TYP_PRUJEZD else None,
+                        polomer_m=pokl_polomer_ef if typ != TYP_PRUJEZD else None,
+                        oblouk_smer=pokl_smer_ef if typ != TYP_PRUJEZD else "",
+                    )
+                    zmen_body(nove, i_new)
 
     with right:
         if ss.vybrany is not None and ss.vybrany < len(P.body):
@@ -930,8 +1227,148 @@ if karta == KARTY[0]:
                     b = P.body[i]
                     _prejmenuj_v_linkach(stary_nazev, novy_nazev)
 
+                # Geometrie stanice / zastávky (délka dle předpisů, natočení, zakřivení podle rychlosti)
+                if b.je_stanice:
+                    st.markdown("**📐 Délka, natočení a oblouk**")
+                    predp_v = (stanice_mod.PREDPIS_DELKY_STANICE if b.typ == TYP_STANICE
+                               else stanice_mod.PREDPIS_DELKY_ZASTAVKA)
+                    dl_auto_v = stanice_mod.predpisova_delka_m(b.typ, P.navrh)
+                    moz_v = ["auto"] + [k for k, _, _, _ in predp_v] + ["vlastni"]
+                    pop_v = {"auto": f"Podle předpisu ({dl_auto_v:.0f} m)", "vlastni": "Vlastní délka [m]"}
+                    for k_p, txt_p, _, _ in predp_v:
+                        pop_v[k_p] = txt_p
+                    if b.delka_m is None:
+                        akt_k = "auto"
+                    else:
+                        shoda = next((k_p for k_p, _, d_p, _ in predp_v if abs(d_p - b.delka_m) < 0.5), "vlastni")
+                        akt_k = shoda
+                    vyb_k = st.selectbox(
+                        "Délka stanice / zastávky",
+                        moz_v,
+                        index=moz_v.index(akt_k),
+                        format_func=pop_v.get,
+                        key=f"vyb_dl_sel_{i}_{ss.body_ver}",
+                        help=stanice_mod.popis_predpisove_delky(b.typ, P.navrh),
+                    )
+                    if vyb_k == "auto":
+                        dl_new = None
+                    elif vyb_k == "vlastni":
+                        dl_new = float(st.number_input(
+                            "Vlastní délka [m]",
+                            min_value=50.0,
+                            max_value=2500.0,
+                            value=float(b.delka_m if b.delka_m is not None else dl_auto_v),
+                            step=25.0,
+                            key=f"vyb_dl_num_{i}_{ss.body_ver}",
+                        ))
+                    else:
+                        dl_new = next(d_p for k_p, _, d_p, _ in predp_v if k_p == vyb_k)
+
+                    # Natočení (azimut)
+                    auto_az = round(stanice_mod.automaticky_azimut(P.body, i), 1)
+                    pevny_az = st.checkbox(
+                        f"Pevné natočení osy (azimut) – auto podle trasy je {auto_az:.0f}°",
+                        value=b.azimut_deg is not None,
+                        key=f"vyb_az_on_{i}_{ss.body_ver}",
+                    )
+                    az_new = b.azimut_deg
+                    if pevny_az:
+                        az_cur = float(b.azimut_deg if b.azimut_deg is not None else auto_az) % 360.0
+                        az_new = float(st.slider(
+                            "Azimut osy ve směru jízdy [°] (0° = S, 90° = V, 180° = J, 270° = Z)",
+                            min_value=0.0,
+                            max_value=359.0,
+                            value=float(round(az_cur) % 360),
+                            step=1.0,
+                            format="%.0f°",
+                            key=f"vyb_az_sl_{i}_{ss.body_ver}",
+                        ))
+                        rc = st.columns(6)
+                        if rc[0].button("−15°", key=f"az_m15_{i}", width="stretch"):
+                            az_new = (az_cur - 15.0) % 360.0
+                        if rc[1].button("−5°", key=f"az_m5_{i}", width="stretch"):
+                            az_new = (az_cur - 5.0) % 360.0
+                        if rc[2].button("+5°", key=f"az_p5_{i}", width="stretch"):
+                            az_new = (az_cur + 5.0) % 360.0
+                        if rc[3].button("+15°", key=f"az_p15_{i}", width="stretch"):
+                            az_new = (az_cur + 15.0) % 360.0
+                        if rc[4].button("⇅180°", key=f"az_180_{i}", width="stretch", help="Obrátit směr o 180°"):
+                            az_new = (az_cur + 180.0) % 360.0
+                        if rc[5].button("🧭", key=f"az_klik_{i}", width="stretch", help="Natočit klikem do mapy"):
+                            ss.natocit_klikem = True
+                            ss.presun = False
+                            st.rerun()
+                    else:
+                        az_new = None
+                        if st.button("🧭 Natočit klikem do mapy", key=f"az_klik_auto_{i}", width="stretch"):
+                            ss.natocit_klikem = True
+                            ss.presun = False
+                            st.rerun()
+
+                    # Zakřivení (oblouk podle rychlosti)
+                    tvar_opts = ["", "L", "P"]
+                    tvar_labels = {"": "Přímá (R = ∞)", "L": "↶ Oblouk vlevo", "P": "↷ Oblouk vpravo"}
+                    akt_tvar = b.oblouk_smer if b.je_v_oblouku else ""
+                    tvar_new = st.selectbox(
+                        "Tvar osy (přímá / mírný oblouk)",
+                        tvar_opts,
+                        index=tvar_opts.index(akt_tvar),
+                        format_func=tvar_labels.get,
+                        key=f"vyb_tvar_{i}_{ss.body_ver}",
+                    )
+                    r_new = b.polomer_m
+                    if tvar_new in ("L", "P"):
+                        v_max_sl = float(max(P.navrh.rychlost_kmh, 80.0))
+                        v_ref_def = float(np.clip(min(P.navrh.rychlost_kmh, 160.0), 40.0, v_max_sl))
+                        v_cur_st = (float(np.clip(stanice_mod.max_rychlost_v_oblouku_stanice(b.polomer_m, P.navrh), 40.0, v_max_sl))
+                                    if b.je_v_oblouku else v_ref_def)
+                        v_ref_st = float(st.slider(
+                            "Rychlost pro výpočet poloměru [km/h]",
+                            min_value=40.0,
+                            max_value=v_max_sl,
+                            value=v_cur_st,
+                            step=10.0,
+                            format="%.0f km/h",
+                            key=f"vyb_v_obl_{i}_{ss.body_ver}",
+                        ))
+                        r_min_v = stanice_mod.min_polomer_stanice(v_ref_st, P.navrh)
+                        r_dop_v = stanice_mod.doporuceny_polomer_stanice(v_ref_st, P.navrh)
+                        rb1, rb2 = st.columns(2)
+                        r_cur_val = float(b.polomer_m if (b.je_v_oblouku and b.polomer_m) else r_min_v)
+                        r_new = float(st.number_input(
+                            "Poloměr oblouku R [m]",
+                            min_value=300.0,
+                            max_value=50000.0,
+                            value=float(np.clip(r_cur_val, 300.0, 50000.0)),
+                            step=50.0,
+                            key=f"vyb_r_obl_{i}_{ss.body_ver}",
+                        ))
+                        if rb1.button(f"Min. R ({r_min_v:,.0f} m)".replace(",", " "), key=f"vyb_rmin_{i}", width="stretch"):
+                            r_new = r_min_v
+                        if rb2.button(f"Dop. R ({r_dop_v:,.0f} m)".replace(",", " "), key=f"vyb_rdop_{i}", width="stretch"):
+                            r_new = r_dop_v
+                        v_dovol = stanice_mod.max_rychlost_v_oblouku_stanice(r_new, P.navrh)
+                        st.caption(f"ČSN 73 4959: zvolený R = **{r_new:,.0f} m** → max. průjezdná rychlost **{v_dovol:.0f} km/h**."
+                                   .replace(",", " "))
+                    else:
+                        r_new = None
+
+                    if (dl_new != b.delka_m or az_new != b.azimut_deg
+                            or r_new != b.polomer_m or tvar_new != b.oblouk_smer):
+                        P.body[i] = dc_replace(
+                            b,
+                            delka_m=dl_new,
+                            azimut_deg=(round(az_new % 360.0, 1) if az_new is not None else None),
+                            polomer_m=r_new,
+                            oblouk_smer=tvar_new,
+                        )
+                        b = P.body[i]
+                        ss.body_ver += 1
+                        st.rerun()
+
                 # Výškové umístění stanice / zastávky (podzemní, vyvýšená, povrchová, auto)
                 if b.je_stanice:
+                    st.markdown("**⛰️ Hloubka pod terénem / výška nad terénem**")
                     um_popis = {
                         UMISTENI_AUTO: "Automaticky",
                         UMISTENI_POVRCH: "Povrchová (0 m)",
@@ -953,14 +1390,14 @@ if karta == KARTY[0]:
                                            else VYCHOZI_HLOUBKA_PODZEMNI_M)
                         hl_new = float(st.slider(
                             "Hloubka pod terénem [m]",
-                            min_value=5.0,
-                            max_value=80.0,
-                            value=float(np.clip(vychozi_hl, 5.0, 80.0)),
+                            min_value=3.0,
+                            max_value=150.0,
+                            value=float(np.clip(vychozi_hl, 3.0, 150.0)),
                             step=1.0,
-                            format="%.0f m",
+                            format="−%.0f m",
                             key=f"vyb_hl_{i}_{ss.body_ver}",
-                            help="Hloubka kolejí pod povrchem terénu. Od 12 m hloubky se stanice řeší jako ražená "
-                                 "podzemní (bez povrchových demolic), mělčí jako hloubená.",
+                            help="Hloubka kolejí pod povrchem terénu (3–150 m). Od 12 m hloubky se stanice řeší jako "
+                                 "ražená podzemní (bez povrchových demolic), mělčí jako hloubená.",
                         ))
                         typ_podz = "ražená podzemní (0 demolic na povrchu)" if hl_new >= P.navrh.hloubka_tunelu_pod_mestem_m else "hloubená podzemní"
                         st.caption(f"⬇️ Koleje **−{hl_new:.0f} m pod terénem** ({typ_podz}).")
@@ -969,9 +1406,9 @@ if karta == KARTY[0]:
                                            else VYCHOZI_VYSKA_VYVYSENA_M)
                         hl_new = float(st.slider(
                             "Výška nad terénem [m]",
-                            min_value=4.0,
-                            max_value=50.0,
-                            value=float(np.clip(vychozi_vy, 4.0, 50.0)),
+                            min_value=3.0,
+                            max_value=80.0,
+                            value=float(np.clip(vychozi_vy, 3.0, 80.0)),
                             step=1.0,
                             format="+%.0f m",
                             key=f"vyb_vy_{i}_{ss.body_ver}",
@@ -998,6 +1435,7 @@ if karta == KARTY[0]:
                     zmen_body(body_mod.prepni_typ(P.body, i), i)
                 if c[1].button("📍 Přesunout", width="stretch", help="Další klik do mapy bod přesune"):
                     ss.presun = True
+                    ss.natocit_klikem = False
                     st.rerun()
                 if c[2].button("🗑️ Smazat", width="stretch"):
                     zmen_body(body_mod.smaz(P.body, i), None)
@@ -1007,7 +1445,7 @@ if karta == KARTY[0]:
                 if c[1].button("⬇️ Později", width="stretch", disabled=i >= len(P.body) - 1):
                     zmen_body(*body_mod.posun(P.body, i, +1))
                 if c[2].button("✖ Zrušit výběr", width="stretch"):
-                    ss.vybrany, ss.presun = None, False
+                    ss.vybrany, ss.presun, ss.natocit_klikem = None, False, False
                     ss.body_ver += 1
                     st.rerun()
 
@@ -1042,8 +1480,16 @@ if karta == KARTY[0]:
                                         (c3, TYP_PRUJEZD, "🔶 Průjezdní")):
                     if col.button(popis, width="stretch", key=f"hl_{typ}"):
                         nazev = vysl["nazev"].split(",")[0]
-                        nove, i_new = body_mod.pridej(P.body, vysl["lat"], vysl["lon"], typ,
-                                                      nazev=nazev if typ == TYP_STANICE else None, obec=nazev)
+                        je_s = typ != TYP_PRUJEZD
+                        nove, i_new = body_mod.pridej(
+                            P.body, vysl["lat"], vysl["lon"], typ,
+                            nazev=nazev if typ == TYP_STANICE else None, obec=nazev,
+                            umisteni=pokl_um_ef if je_s else UMISTENI_AUTO,
+                            hloubka_m=pokl_hl_ef if je_s else None,
+                            delka_m=pokl_delka_ef if (je_s and typ == pokl_typ) else None,
+                            polomer_m=pokl_polomer_ef if je_s else None,
+                            oblouk_smer=pokl_smer_ef if je_s else "",
+                        )
                         ss.hledani = []
                         zmen_body(nove, i_new, vycentrovat=len(nove) <= 2)
 
@@ -1056,12 +1502,20 @@ if karta == KARTY[0]:
                 except Exception as e:
                     st.error(f"Import selhal: {e}")
 
-        st.markdown("**Body trasy** (v pořadí jízdy; lze přímo editovat včetně podzemních stanic a hloubky)")
+        st.markdown("**Body trasy** (v pořadí jízdy; lze přímo editovat délku, azimut, oblouk i hloubku/výšku)")
+        DL = "Délka [m]"
+        AZ = "Azimut [°]"
+        ROBL = "Oblouk R [m]"
+        SOBL = "Směr obl."
         LIM = "Max. rychl. [km/h]"
         HL = "Hloubka/výška [m]"
         df = pd.DataFrame([{
             "Název": b.nazev,
             "Typ": b.typ,
+            DL: b.delka_m if b.je_stanice else None,
+            AZ: b.azimut_deg if b.je_stanice else None,
+            ROBL: b.polomer_m if b.je_v_oblouku else None,
+            SOBL: b.oblouk_smer if b.je_v_oblouku else "",
             "Umístění": b.umisteni if b.je_stanice else UMISTENI_AUTO,
             HL: b.hloubka_m if b.je_stanice else None,
             LIM: b.max_rychlost_kmh,
@@ -1069,9 +1523,9 @@ if karta == KARTY[0]:
             "Délka (lon)": b.lon,
         } for b in P.body])
         if df.empty:
-            df = pd.DataFrame(columns=["Název", "Typ", "Umístění", HL, LIM, "Šířka (lat)", "Délka (lon)"])
-        df[LIM] = pd.to_numeric(df[LIM], errors="coerce")
-        df[HL] = pd.to_numeric(df[HL], errors="coerce")
+            df = pd.DataFrame(columns=["Název", "Typ", DL, AZ, ROBL, SOBL, "Umístění", HL, LIM, "Šířka (lat)", "Délka (lon)"])
+        for col_num in (DL, AZ, ROBL, LIM, HL):
+            df[col_num] = pd.to_numeric(df[col_num], errors="coerce")
         ed = st.data_editor(
             df,
             num_rows="dynamic",
@@ -1080,6 +1534,22 @@ if karta == KARTY[0]:
             key=f"body_editor_{st.session_state.body_ver}",
             column_config={
                 "Typ": st.column_config.SelectboxColumn(options=list(TYPY_BODU), default=TYP_STANICE, required=True),
+                DL: st.column_config.NumberColumn(
+                    format="%.0f", min_value=50, max_value=2500, step=25,
+                    help="Délka stanice/zastávky [m] (prázdné = automaticky podle předpisů).",
+                ),
+                AZ: st.column_config.NumberColumn(
+                    format="%.0f", min_value=0, max_value=359, step=1,
+                    help="Natočení osy stanice/zastávky ve směru jízdy [°] (0=S, 90=V; prázdné = automaticky).",
+                ),
+                ROBL: st.column_config.NumberColumn(
+                    format="%.0f", min_value=300, max_value=50000, step=50,
+                    help="Poloměr oblouku stanice/zastávky [m] (ČSN 73 4959 min. 300 m; prázdné = přímá).",
+                ),
+                SOBL: st.column_config.SelectboxColumn(
+                    options=["", "L", "P"], default="",
+                    help="Směr oblouku ve směru jízdy: prázdné = přímá, L = vlevo, P = vpravo.",
+                ),
                 "Umístění": st.column_config.SelectboxColumn(
                     options=list(UMISTENI_TYPY),
                     default=UMISTENI_AUTO,
@@ -1112,16 +1582,30 @@ if karta == KARTY[0]:
             typ_r = row["Typ"] if row["Typ"] in TYPY_BODU else TYP_STANICE
             um_r = row["Umístění"] if row["Umístění"] in UMISTENI_TYPY else UMISTENI_AUTO
             hl_r = None if pd.isna(row[HL]) else float(row[HL])
+            dl_r = None if pd.isna(row[DL]) else float(row[DL])
+            az_r = None if pd.isna(row[AZ]) else round(float(row[AZ]) % 360.0, 1)
+            r_obl_r = None if pd.isna(row[ROBL]) else float(row[ROBL])
+            s_obl_r = str(row[SOBL] or "") if not pd.isna(row[SOBL]) else ""
             if typ_r == TYP_PRUJEZD:
-                um_r, hl_r = UMISTENI_AUTO, None
-            elif hl_r is not None and um_r == UMISTENI_AUTO:
-                um_r = UMISTENI_PODZEMNI
-            elif um_r == UMISTENI_PODZEMNI and hl_r is None:
-                hl_r = VYCHOZI_HLOUBKA_PODZEMNI_M
-            elif um_r == UMISTENI_VYVYSENA and hl_r is None:
-                hl_r = VYCHOZI_VYSKA_VYVYSENA_M
-            elif um_r in (UMISTENI_AUTO, UMISTENI_POVRCH):
-                hl_r = None
+                um_r, hl_r, dl_r, az_r, r_obl_r, s_obl_r = UMISTENI_AUTO, None, None, None, None, ""
+            else:
+                if hl_r is not None and um_r == UMISTENI_AUTO:
+                    um_r = UMISTENI_PODZEMNI
+                elif um_r == UMISTENI_PODZEMNI and hl_r is None:
+                    hl_r = VYCHOZI_HLOUBKA_PODZEMNI_M
+                elif um_r == UMISTENI_VYVYSENA and hl_r is None:
+                    hl_r = VYCHOZI_VYSKA_VYVYSENA_M
+                elif um_r in (UMISTENI_AUTO, UMISTENI_POVRCH):
+                    hl_r = None
+                if r_obl_r is not None and r_obl_r > 0:
+                    if s_obl_r not in ("L", "P"):
+                        s_obl_r = "L"
+                else:
+                    r_obl_r = None
+                    if s_obl_r in ("L", "P"):
+                        r_obl_r = stanice_mod.min_polomer_stanice(P.navrh.rychlost_kmh, P.navrh)
+                    else:
+                        s_obl_r = ""
             nove.append(Bod(
                 str(row["Název"] or "Bod"),
                 float(row["Šířka (lat)"]),
@@ -1130,6 +1614,10 @@ if karta == KARTY[0]:
                 None if pd.isna(row[LIM]) else float(row[LIM]),
                 um_r,
                 hl_r,
+                az_r,
+                dl_r,
+                r_obl_r,
+                s_obl_r,
             ))
         if nove != P.body:
             # synchronizace přejmenování stanic v linkách, pokud se nezměnil počet bodů
@@ -1155,7 +1643,10 @@ if karta == KARTY[0]:
             d = [float(np.hypot(b[0] - a[0], b[1] - a[1])) / 1000 for a, b in zip(xy[:-1], xy[1:])]
             n_podz = sum(b.je_podzemni for b in P.body)
             n_vyv = sum(b.je_vyvysena for b in P.body)
+            n_orient = sum(b.ma_pevnou_geometrii for b in P.body)
             extra_st = ""
+            if n_orient:
+                extra_st += f", s pevně zadanou osou: {n_orient}"
             if n_podz:
                 extra_st += f", podzemních: {n_podz}"
             if n_vyv:

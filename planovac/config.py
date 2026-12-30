@@ -38,6 +38,10 @@ class Bod:
     max_rychlost_kmh: float | None = None   # limit rychlosti úseku od tohoto bodu k dalšímu (None = globální)
     umisteni: str = UMISTENI_AUTO           # auto | povrchová | podzemní | vyvýšená (jen pro stanice/zastávky)
     hloubka_m: float | None = None          # u podzemní: hloubka pod zemí [m]; u vyvýšené: výška nad zemí [m]
+    azimut_deg: float | None = None         # orientace osy stanice/zastávky ve směru jízdy [°] (0=S, 90=V); None = auto
+    delka_m: float | None = None            # délka stanice/zastávky [m] (None = dle předpisů / parametrů)
+    polomer_m: float | None = None          # poloměr oblouku osy stanice/zastávky [m] (None = přímá)
+    oblouk_smer: str = ""                   # "" (přímá) | "L" (oblouk vlevo) | "P" (oblouk vpravo)
 
     @property
     def je_stanice(self) -> bool:
@@ -59,6 +63,15 @@ class Bod:
     @property
     def je_povrchova(self) -> bool:
         return self.je_stanice and self.umisteni == UMISTENI_POVRCH
+
+    @property
+    def je_v_oblouku(self) -> bool:
+        return self.je_stanice and self.polomer_m is not None and self.polomer_m > 0 and self.oblouk_smer in ("L", "P")
+
+    @property
+    def ma_pevnou_geometrii(self) -> bool:
+        """True, pokud má stanice/zastávka ručně zadané natočení (azimut) nebo oblouk."""
+        return self.je_stanice and (self.azimut_deg is not None or self.je_v_oblouku)
 
     def cilova_vyska_rel_m(self) -> float | None:
         """Požadovaná výška kolejí vůči terénu [m] (+ nad, − pod), nebo None při ``auto`` / průjezdním bodě."""
@@ -85,6 +98,17 @@ class Bod:
             h = self.hloubka_m if self.hloubka_m is not None else VYCHOZI_VYSKA_VYVYSENA_M
             return f"vyvýšená (+{h:g} m)"
         return "povrchová"
+
+    def popis_geometrie(self) -> str:
+        """Čitelný popisek směru a zakřivení stanice/zastávky pro GUI a reporty."""
+        if not self.je_stanice:
+            return "—"
+        smer_txt = f"{self.azimut_deg % 360.0:.0f}°" if self.azimut_deg is not None else "auto"
+        if self.je_v_oblouku:
+            strana = "vlevo" if self.oblouk_smer == "L" else "vpravo"
+            r_txt = f"R {self.polomer_m:,.0f} m {strana}".replace(",", " ")
+            return f"{smer_txt} · {r_txt}"
+        return f"{smer_txt} · přímá" if self.azimut_deg is not None else "automaticky"
 
 
 
@@ -434,10 +458,36 @@ class Project:
                 data["umisteni"] = UMISTENI_PODZEMNI
             if data.get("hloubka_m") is not None and data.get("umisteni") in (None, UMISTENI_AUTO):
                 data["umisteni"] = UMISTENI_PODZEMNI
+            if data.get("azimut_deg") is not None:
+                data["azimut_deg"] = float(data["azimut_deg"]) % 360.0
+            if data.get("delka_m") is not None:
+                dm = float(data["delka_m"])
+                data["delka_m"] = dm if dm > 0 else None
+            if data.get("polomer_m") is not None:
+                rm = float(data["polomer_m"])
+                if rm == 0:
+                    data["polomer_m"] = None
+                    data["oblouk_smer"] = ""
+                else:
+                    if rm < 0 and not data.get("oblouk_smer"):
+                        data["oblouk_smer"] = "P"
+                    data["polomer_m"] = abs(rm)
+                    if not data.get("oblouk_smer"):
+                        data["oblouk_smer"] = "L"
+            if data.get("oblouk_smer") not in ("L", "P"):
+                data["oblouk_smer"] = ""
+                if data.get("polomer_m") is not None:
+                    data["polomer_m"] = None
+            elif data.get("polomer_m") is None:
+                data["oblouk_smer"] = ""
             b = build(Bod, data)
             if not b.je_stanice:
                 b.umisteni = UMISTENI_AUTO
                 b.hloubka_m = None
+                b.azimut_deg = None
+                b.delka_m = None
+                b.polomer_m = None
+                b.oblouk_smer = ""
             return b
 
         body = [build_bod(b) for b in (d.get("body") or [])]
@@ -501,6 +551,22 @@ class Project:
                 elif n.vyska_estakady_max_m > 0 and b.hloubka_m > n.vyska_estakady_max_m:
                     err.append(f"Vyvýšená stanice/zastávka {i + 1} ({b.nazev}) má výšku {b.hloubka_m:g} m, "
                                f"ale max. výška estakády je {n.vyska_estakady_max_m:g} m.")
+            if b.je_stanice:
+                if b.delka_m is not None and not (50.0 <= b.delka_m <= 2500.0):
+                    err.append(f"Délka stanice/zastávky {i + 1} ({b.nazev}) musí být 50–2500 m.")
+                if b.oblouk_smer not in ("", "L", "P"):
+                    err.append(f"Stanice/zastávka {i + 1} ({b.nazev}) má neplatný směr oblouku '{b.oblouk_smer}'.")
+                if b.polomer_m is not None:
+                    if not (300.0 <= b.polomer_m <= 50000.0):
+                        err.append(f"Poloměr oblouku stanice/zastávky {i + 1} ({b.nazev}) musí být 300–50 000 m "
+                                   "(ČSN 73 4959 vyžaduje min. 300 m).")
+                    else:
+                        dl = float(b.delka_m) if b.delka_m is not None else (
+                            n.delka_nastupiste_zastavky_m if b.je_zastavka else 1100.0
+                        )
+                        if dl / b.polomer_m > math.pi / 2:
+                            err.append(f"Oblouk stanice/zastávky {i + 1} ({b.nazev}) je příliš ostrý vzhledem k její "
+                                       f"délce ({dl:.0f} m při R = {b.polomer_m:.0f} m).")
         if self.body and self.body[0].typ != TYP_STANICE:
             err.append("První bod musí být stanice.")
         if self.body and self.body[-1].typ != TYP_STANICE:

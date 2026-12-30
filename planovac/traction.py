@@ -148,11 +148,13 @@ def compute(s, z, krivost, body_s, body_nazvy, je_stanice, navrh: NavrhoveParame
     rez = 1 + vlak.rezerva_pct / 100.0
     pobyt = vlak.pobyt_stanice_s
     idx = [int(np.argmin(np.abs(s - x))) for x in st_s]
+    t0_base = float(t[idx[0]]) if idx else 0.0
+    te0_base = float(te[idx[0]]) if idx else 0.0
     jr = []
     cas_st = []
     pocet_pobytu = 0
     for k in range(len(st_s)):
-        base = t[idx[k]] * rez + pobyt * pocet_pobytu
+        base = (t[idx[k]] - t0_base) * rez + pobyt * pocet_pobytu
         cas_st.append(base)
         if k == 0:
             jr.append((st_n[k], np.nan, 0.0, True))
@@ -171,7 +173,7 @@ def compute(s, z, krivost, body_s, body_nazvy, je_stanice, navrh: NavrhoveParame
         L = (s[idx[b]] - s[idx[a]]) / 1000.0
         radky.append(RadekJR(st_n[a], st_n[b], L, jd, L / max(jd / 3600, 1e-9)))
     celkem = jr[-1][1]
-    express = float(te[-1] * rez)
+    express = float((te[idx[-1]] - te0_base) * rez) if idx else float(te[-1] * rez)
     return JizdniDoby(s=s, v_kmh=v * 3.6, v_express_kmh=ve * 3.6, vlim_kmh=vlim, radky=radky, celkem_s=celkem,
                       express_s=express, jizdni_rad=jr, vlak=vlak.nazev, linka=linka.nazev if linka else "")
 

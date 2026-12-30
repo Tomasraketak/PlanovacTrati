@@ -50,6 +50,7 @@ class Alignment:
     Rpref: float = 0.0
     mezi: float = 0.0         # nejkratší přímá mezi oblouky
     body: object = None       # ``_Body`` – pro nové natočení přímých u zadaných bodů
+    bloky: list | None = None  # bloky (stanice / úsek) pro osy s pevně orientovanými/obloukovými stanicemi
 
     @property
     def delka(self) -> float:
@@ -316,21 +317,278 @@ def _fit_radii(pis, Rmin, Rpref, mezi: float = 0.0):
     return np.array(R), delta
 
 
+def _vloz_tecny_do_pis(
+    pis: list[_PI],
+    start_tan: np.ndarray | None,
+    end_tan: np.ndarray | None,
+    R_turn: float,
+    faktor: float,
+) -> list[_PI]:
+    """Vloží pevné vodicí vrcholy (PI) za začátek / před konec podúseku pro přesnou tečnou návaznost."""
+    if len(pis) < 2 or (start_tan is None and end_tan is None):
+        return pis
+
+    out = list(pis)
+    f_eff = max(faktor, 0.15)
+    d_clear = max(50.0, 0.35 * R_turn * f_eff)
+
+    def _pridat_odjezd(seznam: list[_PI], tan: np.ndarray) -> tuple[list[_PI], int]:
+        p0 = seznam[0].xy
+        # odstranit blízké volné vrcholy těsně za zhlavím, aby netvořily ostré zalomení
+        k = 1
+        while k < len(seznam) - 1 and not seznam[k].fixed and float(np.hypot(*(seznam[k].xy - p0))) < d_clear:
+            k += 1
+        rest = seznam[k:]
+        Q = rest[0].xy
+        gap = float(np.hypot(*(Q - p0)))
+        if gap < 5.0:
+            return seznam, 0
+        v = _unit(Q - p0)
+        delta = float(np.arccos(np.clip(np.dot(tan, v), -1.0, 1.0)))
+        if delta < np.radians(1.5):
+            d = min(40.0, 0.25 * gap)
+            guides = [_PI(p0 + d * tan, fixed=True)]
+        elif delta <= np.radians(105.0):
+            t_need = R_turn * math.tan(delta * 0.5) + 25.0
+            cap = (0.45 if (end_tan is not None and len(rest) == 1) else 0.75) * gap
+            d = min(t_need, cap)
+            if faktor < 1.0:
+                d = max(d * faktor, min(15.0, 0.25 * gap))
+            d = max(d, min(10.0, 0.25 * gap))
+            guides = [_PI(p0 + d * tan, fixed=True)]
+        else:
+            # stanice míří od cíle (úhel > 105°): plynulá vratná smyčka dvěma 90° oblouky
+            cross = float(tan[0] * v[1] - tan[1] * v[0])
+            side = 1.0 if cross >= 0.0 else -1.0
+            n_side = side * np.array([-tan[1], tan[0]])
+            r_u = max(min(R_turn, 0.4 * max(gap, 400.0)) * max(faktor, 0.35), 180.0)
+            p1 = p0 + (r_u + 25.0) * tan
+            p2 = p1 + (2.0 * r_u + 50.0) * n_side
+            guides = [_PI(p1, fixed=True), _PI(p2, fixed=True)]
+        seznam[0].req_after = 0.0
+        return [seznam[0]] + guides + rest, len(guides)
+
+    n_start_guides = 0
+    if start_tan is not None:
+        out, n_start_guides = _pridat_odjezd(out, _unit(np.asarray(start_tan, float)))
+
+    if end_tan is not None:
+        # symetricky od konce (při pohledu pozpátku ve směru -end_tan)
+        rev = [replace(p, xy=p.xy.copy()) for p in reversed(out)]
+        # zajistit, aby odstranění blízkých vrcholů neodstranilo vodicí vrcholy začátku (už mají fixed=True)
+        rev, n_end_guides = _pridat_odjezd(rev, -_unit(np.asarray(end_tan, float)))
+        out = list(reversed(rev))
+        out[-1].req_pred = 0.0
+        # jedním průchodem upravit délku jednoho vodicího vrcholu začátku, pokud se po vložení konce zvětšil lom
+        if start_tan is not None and n_start_guides == 1 and n_end_guides >= 1 and len(out) >= 4:
+            tan0 = _unit(np.asarray(start_tan, float))
+            p0 = out[0].xy
+            q_nxt = out[2].xy
+            v_nxt = _unit(q_nxt - p0)
+            delta_now = float(np.arccos(np.clip(np.dot(tan0, v_nxt), -1.0, 1.0)))
+            if np.radians(1.5) <= delta_now <= np.radians(105.0):
+                gap_now = float(np.hypot(*(q_nxt - p0)))
+                t_need = R_turn * math.tan(delta_now * 0.5) + 25.0
+                d_new = min(t_need, 0.55 * gap_now)
+                if faktor < 1.0:
+                    d_new = max(d_new * faktor, min(15.0, 0.25 * gap_now))
+                out[1] = _PI(p0 + max(d_new, 10.0) * tan0, fixed=True)
+    return out
+
+
+def _sloz_bloky(bloky: list, points_xy, ds: float, varovani: list[str], Rmin: float, Rpref: float,
+                mezi: float = 0.0) -> Alignment:
+    """Složí výsledný :class:`Alignment` z posloupnosti pevných stanic a otevřených úseků."""
+    xs: list[np.ndarray] = []
+    ks: list[np.ndarray] = []
+    prvky: list[Prvek] = []
+    s_cur = 0.0
+
+    def _pridej_prvek(p: Prvek):
+        if p.delka < 1e-6:
+            return
+        if prvky and p.typ == "přímá" and prvky[-1].typ == "přímá":
+            prvky[-1].s1 = s_cur + p.delka
+        else:
+            prvky.append(Prvek(p.typ, s_cur, s_cur + p.delka, p.R, p.smer))
+
+    for blk in bloky:
+        if blk[0] == "stanice":
+            _, xy_st, k_st, prvek_st = blk
+            if xs:
+                xs.append(xy_st[1:])
+                ks.append(k_st[1:])
+            else:
+                xs.append(xy_st)
+                ks.append(k_st)
+            _pridej_prvek(prvek_st)
+            s_cur += prvek_st.delka
+        else:
+            _, pis_u, rm_u, rp_u = blk
+            R_u, d_u = _fit_radii(pis_u, rm_u, rp_u, mezi)
+            al_u = _generate(pis_u, R_u, d_u, [pis_u[0].xy, pis_u[-1].xy], ds, [])
+            if xs:
+                xs.append(al_u.xy[1:])
+                ks.append(al_u.krivost[1:])
+            else:
+                xs.append(al_u.xy)
+                ks.append(al_u.krivost)
+            for p in al_u.prvky:
+                _pridej_prvek(p)
+                s_cur += p.delka
+
+    xy = np.vstack(xs)
+    k_arr = np.concatenate(ks)
+    s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+    body_s = []
+    for p in points_xy:
+        d = np.hypot(xy[:, 0] - p[0], xy[:, 1] - p[1])
+        body_s.append(float(s[int(np.argmin(d))]))
+    return Alignment(
+        xy=xy,
+        s=s,
+        krivost=k_arr,
+        prvky=prvky,
+        body_s=body_s,
+        varovani=varovani,
+        pis=None,
+        Rmin=Rmin,
+        Rpref=Rpref,
+        mezi=mezi,
+        bloky=bloky,
+    )
+
+
+def _bloky_xy(bloky: list, ds: float, mezi: float = 0.0) -> np.ndarray:
+    """Rychlá verze složení souřadnic bloků (pro hodnocení kandidátů ve ``zlepsi_osu``)."""
+    xs: list[np.ndarray] = []
+    for blk in bloky:
+        if blk[0] == "stanice":
+            xy_st = blk[1]
+            xs.append(xy_st[1:] if xs else xy_st)
+        else:
+            _, pis_u, rm_u, rp_u = blk
+            R_u, d_u = _fit_radii(pis_u, rm_u, rp_u, mezi)
+            xy_u = _generate_xy(pis_u, R_u, d_u, ds)
+            xs.append(xy_u[1:] if xs else xy_u)
+    return np.vstack(xs)
+
+
+def _fit_alignment_s_geometrii(
+    points_xy,
+    je_stanice,
+    seg_paths,
+    Rmin,
+    Rpref,
+    Lp,
+    tol,
+    ds,
+    zony,
+    ref_xy,
+    rmin_useky,
+    stanice_zona,
+    stanice_geom,
+    faktor: float,
+    mezi: float = 0.0,
+) -> Alignment:
+    """Sestaví osu po blocích (pevné stanice + otevřené úseky s přesnou tečnou návazností)."""
+    n = len(points_xy)
+    Lps = list(Lp) if hasattr(Lp, "__len__") else [Lp] * n
+    fixed_set = {j for j, g in enumerate(stanice_geom) if g is not None and g.pevna}
+    bloky = []
+    varovani: list[str] = []
+
+    def _station_block(j: int):
+        g = stanice_geom[j]
+        if g.polomer_m is not None and g.oblouk_smer in ("L", "P"):
+            pr = Prvek("oblouk", 0.0, g.delka_m, float(g.polomer_m), g.oblouk_smer)
+        else:
+            pr = Prvek("přímá", 0.0, g.delka_m)
+        return ("stanice", g.xy.copy(), g.krivost.copy(), pr)
+
+    cur = 0
+    while cur < n:
+        if cur in fixed_set:
+            bloky.append(_station_block(cur))
+        if cur == n - 1:
+            break
+        nxt = next((j for j in range(cur + 1, n) if j in fixed_set), n - 1)
+        g_start = stanice_geom[cur] if cur in fixed_set else None
+        g_end = stanice_geom[nxt] if nxt in fixed_set else None
+
+        sub_pts = [np.asarray(points_xy[j], float) for j in range(cur, nxt + 1)]
+        sub_st = [bool(je_stanice[j]) for j in range(cur, nxt + 1)]
+        sub_lp = [float(Lps[j]) for j in range(cur, nxt + 1)]
+        sub_paths = [np.asarray(seg_paths[j], float).copy() for j in range(cur, nxt)]
+
+        if g_start is not None:
+            sub_pts[0] = g_start.p_out.copy()
+            sub_st[0] = False
+            sub_lp[0] = 0.0
+            sub_paths[0] = sub_paths[0].copy()
+            sub_paths[0][0] = g_start.p_out.copy()
+        if g_end is not None:
+            sub_pts[-1] = g_end.p_in.copy()
+            sub_st[-1] = False
+            sub_lp[-1] = 0.0
+            sub_paths[-1] = sub_paths[-1].copy()
+            sub_paths[-1][-1] = g_end.p_in.copy()
+
+        sub_rmin_u = rmin_useky[cur:nxt] if rmin_useky else None
+        if len(sub_pts) == 2 and float(np.hypot(*(sub_pts[1] - sub_pts[0]))) < 20.0:
+            pis_u = [_PI(sub_pts[0], fixed=True, rmin=Rmin), _PI(sub_pts[1], fixed=True, rmin=Rmin)]
+            bloky.append(("usek", pis_u, Rmin, Rpref))
+        else:
+            al_u = _fit_alignment(
+                sub_pts,
+                sub_st,
+                sub_paths,
+                Rmin,
+                Rpref,
+                Lp=sub_lp,
+                tol=tol,
+                ds=ds,
+                zony=zony,
+                ref_xy=ref_xy,
+                rmin_useky=sub_rmin_u,
+                stanice_zona=stanice_zona,
+                faktor=faktor,
+                mezi=mezi,
+                start_tan=g_start.t_out if g_start is not None else None,
+                end_tan=g_end.t_in if g_end is not None else None,
+            )
+            varovani.extend(al_u.varovani)
+            bloky.append(("usek", al_u.pis, Rmin, Rpref))
+        cur = nxt
+
+    return _sloz_bloky(bloky, points_xy, ds, varovani, Rmin, Rpref, mezi)
+
+
 def fit_alignment(points_xy, je_stanice, seg_paths, Rmin, Rpref, Lp=400.0, tol=150.0, ds=10.0,
                   zony: list[tuple[float, float, float]] | None = None, ref_xy: np.ndarray | None = None,
                   rmin_useky: list[float] | None = None,
-                  stanice_zona: tuple | None = None, mezi: float = 0.0) -> Alignment:
+                  stanice_zona: tuple | None = None, mezi: float = 0.0,
+                  stanice_geom: list | None = None) -> Alignment:
     """Vloží přímé a oblouky do koridorů (viz ``_fit_alignment``) a zaručí, že se osa nekříží sama se sebou.
 
     Kdyby se křížila (blízké zadané body, ostré lomy), zkrátí postupně pomocné úseky kolem zadaných bodů,
     nakonec vede osu přímo zadanými body s vepsanými oblouky.
+    ``stanice_geom`` – volitelný seznam :class:`planovac.stanice.StaniceGeometrie` (nebo ``None``) pro
+    pevně natočené nebo obloukové stanice/zastávky.
     """
+    ma_pevne = bool(stanice_geom and any(g is not None and g.pevna for g in stanice_geom))
     al = None
     for faktor in (1.0, 0.6, 0.3, 0.1, 0.0):
-        al = _fit_alignment(points_xy, je_stanice, seg_paths, Rmin, Rpref, Lp, tol, ds, zony, ref_xy, rmin_useky,
-                            stanice_zona, faktor, mezi)
+        if ma_pevne:
+            al = _fit_alignment_s_geometrii(
+                points_xy, je_stanice, seg_paths, Rmin, Rpref, Lp, tol, ds,
+                zony, ref_xy, rmin_useky, stanice_zona, stanice_geom, faktor, mezi,
+            )
+        else:
+            al = _fit_alignment(points_xy, je_stanice, seg_paths, Rmin, Rpref, Lp, tol, ds, zony, ref_xy, rmin_useky,
+                                stanice_zona, faktor, mezi)
         if _bez_smycky(al.xy):
-            if faktor < 0.5 and any(je_stanice[1:-1]):
+            if faktor < 0.5 and not ma_pevne and any(je_stanice[1:-1]):
                 al.varovani.append("Zadané body jsou příliš blízko sebe nebo v ostrém úhlu – aby osa netvořila "
                                    "smyčku, bylo u některé mezilehlé stanice zkráceno nástupiště.")
             return al
@@ -345,7 +603,8 @@ def fit_alignment(points_xy, je_stanice, seg_paths, Rmin, Rpref, Lp=400.0, tol=1
 def _fit_alignment(points_xy, je_stanice, seg_paths, Rmin, Rpref, Lp=400.0, tol=150.0, ds=10.0,
                   zony: list[tuple[float, float, float]] | None = None, ref_xy: np.ndarray | None = None,
                   rmin_useky: list[float] | None = None,
-                  stanice_zona: tuple | None = None, faktor: float = 1.0, mezi: float = 0.0) -> Alignment:
+                  stanice_zona: tuple | None = None, faktor: float = 1.0, mezi: float = 0.0,
+                  start_tan: np.ndarray | None = None, end_tan: np.ndarray | None = None) -> Alignment:
     """Vloží přímé a oblouky do koridorů (jeden pokus; ``faktor`` viz ``_build_pis``).
 
     ``rmin_useky`` – min. poloměr pro každý úsek mezi sousedními zadanými body (ručně snížená rychlost úseku);
@@ -357,7 +616,13 @@ def _fit_alignment(points_xy, je_stanice, seg_paths, Rmin, Rpref, Lp=400.0, tol=
     poloměr, který vlak při rozjezdu / brzdění ještě neomezí.
     ``mezi`` – nejkratší přímá mezi sousedními oblouky.
     """
+    r_st_z = stanice_zona[2] if stanice_zona else None
     pis, body = _build_pis(points_xy, je_stanice, seg_paths, Lp, tol, Rpref, faktor)
+    if start_tan is not None or end_tan is not None:
+        r_turn = min(Rpref, r_st_z) if r_st_z else Rmin
+        if rmin_useky:
+            r_turn = min(r_turn, min(rmin_useky))
+        pis = _vloz_tecny_do_pis(pis, start_tan, end_tan, r_turn, faktor)
     varovani: list[str] = []
     # odstranit téměř přímé vrcholy
     if len(pis) > 2:
@@ -577,6 +842,73 @@ def zlepsi_osu(al: Alignment, points_xy, objective, ds: float = 10.0, offsets=(-
     koridor vyhnul. Tento krok je po vložení oblouků znovu odtlačí. Nikdy nezhorší hodnotu ``objective``.
     ``vhodne(k, xy_okoli) -> bool`` (volitelné) – přeskočí vrcholy, kde nic nehrozí.
     """
+    if al.bloky is not None:
+        bloky = [
+            (b[0], b[1], b[2], b[3]) if b[0] == "stanice" else (
+                "usek",
+                [replace(p, xy=p.xy.copy()) for p in b[1]],
+                b[2],
+                b[3],
+            )
+            for b in al.bloky
+        ]
+        puv_bloky = [
+            None if b[0] == "stanice" else [p.xy.copy() for p in b[1]]
+            for b in bloky
+        ]
+
+        def hodnota_bloky(prah: float = np.inf):
+            poruseni = 0.0
+            for blk in bloky:
+                if blk[0] != "usek" or len(blk[1]) < 3:
+                    continue
+                _, seznam, rm_u, rp_u = blk
+                R_u, d_u = _fit_radii(seznam, rm_u, rp_u, al.mezi)
+                rm_a = np.array([p.rmin for p in seznam])
+                mask = (d_u[1:-1] > 1e-6) & (R_u[1:-1] < rm_a[1:-1] - 1e-6)
+                if mask.any():
+                    poruseni += float(np.sum((rm_a[1:-1][mask] - R_u[1:-1][mask]) / rm_a[1:-1][mask]))
+            xy = _bloky_xy(bloky, ds, al.mezi)
+            val = float(objective(xy)) + 1e7 * poruseni
+            if val < prah and not _bez_smycky(xy):
+                return np.inf
+            return val
+
+        best = hodnota_bloky()
+        start = best
+        for _ in range(sweeps):
+            zlepseno = False
+            for bi, blk in enumerate(bloky):
+                if blk[0] != "usek":
+                    continue
+                pis_u = blk[1]
+                puv_u = puv_bloky[bi]
+                for k in range(1, len(pis_u) - 1):
+                    if pis_u[k].fixed:
+                        continue
+                    if vhodne is not None and not vhodne(k, pis_u[k - 1].xy, pis_u[k].xy, pis_u[k + 1].xy):
+                        continue
+                    t = _unit(pis_u[k + 1].xy - pis_u[k - 1].xy)
+                    nrm = np.array([-t[1], t[0]])
+                    orig = pis_u[k].xy.copy()
+                    lok_best, lok_xy = best, None
+                    for off in offsets:
+                        novy = orig + off * nrm
+                        if np.hypot(*(novy - puv_u[k])) > max_posun:
+                            continue
+                        pis_u[k].xy = novy
+                        h = hodnota_bloky(lok_best - 1e-9)
+                        if h < lok_best - 1e-9:
+                            lok_best, lok_xy = h, novy
+                    pis_u[k].xy = lok_xy if lok_xy is not None else orig
+                    if lok_xy is not None:
+                        best, zlepseno = lok_best, True
+            if not zlepseno:
+                break
+        if best >= start - 1e-9:
+            return al
+        return _sloz_bloky(bloky, points_xy, ds, list(al.varovani), al.Rmin, al.Rpref, al.mezi)
+
     if al.pis is None or len(al.pis) < 3:
         return al
     pis = [replace(p, xy=p.xy.copy()) for p in al.pis]

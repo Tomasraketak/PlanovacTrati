@@ -217,7 +217,9 @@ def stanice_pro_auto(r: Result) -> list[tuple[str, float, float]]:
 
 
 def tab_stanice(r: Result) -> pd.DataFrame:
-    """Přehled stanic a zastávek: staničení, terén, niveleta a skutečná hloubka / výška."""
+    """Přehled stanic a zastávek: staničení, délka, natočení/oblouk, terén, niveleta a skutečná hloubka / výška."""
+    from . import stanice as stanice_mod
+
     s = r.osa.s
     rows = []
     for i, (b, bs) in enumerate(zip(r.project.body, r.osa.body_s)):
@@ -233,10 +235,13 @@ def tab_stanice(r: Result) -> pd.DataFrame:
             skut = f"⬆️ vyvýšená (+{rel:.1f} m)"
         else:
             skut = "povrchová"
+        dl = stanice_mod.delka_nastupiste_bodu(b, r.project.navrh)
         rows.append({
             "Název": b.nazev,
             "Typ": b.typ,
             "km": round(bs / 1000.0, 2),
+            "Délka [m]": round(dl),
+            "Směr / oblouk": b.popis_geometrie(),
             "Nastavení": b.popis_umisteni(),
             "Terén [m n. m.]": round(zt, 1),
             "Niveleta [m n. m.]": round(zk, 1),
@@ -519,9 +524,12 @@ def build_map(r: Result, cost_layer: bool = True, fit: bool = True):
     fg_km.add_to(m)
 
     # stanice a body (párování s jízdním řádem podle pořadí, funguje i při shodných názvech)
+    from . import stanice as stanice_mod
+
+    fg_st = folium.FeatureGroup("Stanice a zastávky (délka / nástupiště)", show=True)
     jr_list = list(r.jizda.jizdni_rad)
     jr_idx = 0
-    for b, bs in zip(r.project.body, r.osa.body_s):
+    for idx_b, (b, bs) in enumerate(zip(r.project.body, r.osa.body_s)):
         i = min(int(np.searchsorted(s, bs)), len(s) - 1)
         if b.je_stanice:
             if jr_idx < len(jr_list):
@@ -533,25 +541,49 @@ def build_map(r: Result, cost_layer: bool = True, fit: bool = True):
             if rel < -1.5:
                 vyska_txt = f"<br>⬇️ pod terénem {-rel:.1f} m"
                 barva_ik = "darkpurple" if not b.je_zastavka else "purple"
+                barva_linie = "#6c3483"
             elif rel > 3.5:
                 vyska_txt = f"<br>⬆️ nad terénem +{rel:.1f} m"
                 barva_ik = "orange" if not b.je_zastavka else "cadetblue"
+                barva_linie = "#d35400"
             else:
                 vyska_txt = "<br>povrchová"
                 barva_ik = "green" if b.je_zastavka else "darkblue"
+                barva_linie = "#27ae60" if b.je_zastavka else "#1e3c72"
+            dl_st = stanice_mod.delka_nastupiste_bodu(b, r.project.navrh)
+            geom_txt = f"<br>délka {dl_st:.0f} m · {html.escape(b.popis_geometrie())}"
+            # vykreslit reálnou čáru / oblouk stanice na ose
+            if b.ma_pevnou_geometrii:
+                g_st = stanice_mod.geometrie_stanice(b, r.project.body, idx_b, r.project.navrh, ds=15.0, crs=crs)
+                st_ll = xy_array_to_latlon(g_st.xy, crs=crs) if g_st is not None else []
+            else:
+                m_st = np.abs(s - bs) <= dl_st / 2.0 + 5.0
+                idx_st = np.flatnonzero(m_st)
+                st_ll = [latlon[j] for j in idx_st] if len(idx_st) > 1 else []
+            if len(st_ll) > 1:
+                folium.PolyLine(st_ll, color="#fff", weight=13, opacity=0.9).add_to(fg_st)
+                folium.PolyLine(
+                    st_ll,
+                    color=barva_linie,
+                    weight=8,
+                    opacity=0.95,
+                    dash_array="10 6" if rel < -1.5 else None,
+                    tooltip=f"{'🚏' if b.je_zastavka else '🚉'} {b.nazev} ({dl_st:.0f} m, {b.popis_geometrie()})",
+                ).add_to(fg_st)
             nast_txt = f" · nastavení: {b.popis_umisteni()}" if b.umisteni != "auto" else ""
             popup = (f"<b>{'🚏' if b.je_zastavka else '🚉'} {html.escape(b.nazev)}</b> "
                      f"({'zastávka' if b.je_zastavka else 'stanice'}{html.escape(nast_txt)})"
-                     f"<br>km {bs / 1000:.2f}<br>niveleta {r.z_kolej[i]:.0f} m n. m. "
+                     f"<br>km {bs / 1000:.2f}{geom_txt}<br>niveleta {r.z_kolej[i]:.0f} m n. m. "
                      f"(terén {r.z_teren[i]:.0f} m){vyska_txt}"
                      f"<br>příjezd {fmt_cas(pr)} | odjezd {fmt_cas(od)}")
             tip_extra = f" (⬇️ {-rel:.0f} m)" if rel < -1.5 else (f" (⬆️ +{rel:.0f} m)" if rel > 3.5 else "")
-            folium.Marker([b.lat, b.lon], tooltip=f"{b.nazev}{tip_extra}", popup=folium.Popup(popup, max_width=280),
+            folium.Marker([b.lat, b.lon], tooltip=f"{b.nazev}{tip_extra}", popup=folium.Popup(popup, max_width=290),
                           icon=folium.Icon(color=barva_ik,
                                            icon="pause" if b.je_zastavka else "train", prefix="fa")).add_to(m)
         else:
             folium.CircleMarker([b.lat, b.lon], radius=7, color="#2c3e50", fill=True, fill_color="#f1c40f",
                                 fill_opacity=1, tooltip=f"Průjezdní bod: {b.nazev} (km {bs / 1000:.2f})").add_to(m)
+    fg_st.add_to(m)
 
     # souběh se stávající tratí / silnicí
     if r.soubeh:
@@ -736,17 +768,36 @@ def to_geojson(r: Result) -> str:
                                                         "do_km": round(s[b1] / 1000, 3),
                                                         "delka_m": round(float(s[b1] - s[a0]), 1), "barva": BARVY[t]},
                       "geometry": {"type": "LineString", "coordinates": [[p[1], p[0]] for p in latlon[a0:b1 + 1]]}})
-    for b, bs in zip(r.project.body, r.osa.body_s):
+    from . import stanice as stanice_mod
+
+    for idx_b, (b, bs) in enumerate(zip(r.project.body, r.osa.body_s)):
         k_i = min(int(np.searchsorted(s, bs)), len(s) - 1)
         props = {
             "nazev": b.nazev,
             "typ": b.typ,
             "km": round(bs / 1000, 3),
             "umisteni": b.popis_umisteni(),
+            "geometrie": b.popis_geometrie(),
             "teren_m": round(float(r.z_teren[k_i]), 1),
             "niveleta_m": round(float(r.z_kolej[k_i]), 1),
             "vyska_nad_terenem_m": round(float(r.z_kolej[k_i] - r.z_teren[k_i]), 1),
         }
+        if b.je_stanice:
+            dl_st = stanice_mod.delka_nastupiste_bodu(b, r.project.navrh)
+            props["delka_m"] = round(dl_st, 1)
+            if b.azimut_deg is not None:
+                props["azimut_deg"] = round(b.azimut_deg, 1)
+            if b.je_v_oblouku:
+                props["polomer_m"] = round(b.polomer_m, 1)
+                props["oblouk_smer"] = b.oblouk_smer
+            g_st = stanice_mod.geometrie_stanice(b, r.project.body, idx_b, r.project.navrh, ds=15.0, crs=crs)
+            if g_st is not None and len(g_st.xy) > 1:
+                ll_st = xy_array_to_latlon(g_st.xy, crs=crs)
+                feats.append({
+                    "type": "Feature",
+                    "properties": {**props, "typ": f"{b.typ} – osa"},
+                    "geometry": {"type": "LineString", "coordinates": [[p[1], p[0]] for p in ll_st]},
+                })
         feats.append({"type": "Feature", "properties": props,
                       "geometry": {"type": "Point", "coordinates": [b.lon, b.lat]}})
     for u in r.soubeh:
@@ -772,30 +823,43 @@ def to_geojson(r: Result) -> str:
 
 
 def to_kml(r: Result) -> str:
+    from . import stanice as stanice_mod
+
     def kml_color(hexc):
         hexc = hexc.lstrip("#")
         return f"ff{hexc[4:6]}{hexc[2:4]}{hexc[0:2]}"
 
-    latlon = xy_array_to_latlon(r.osa.xy, crs=_crs(r))
+    crs = _crs(r)
+    latlon = xy_array_to_latlon(r.osa.xy, crs=crs)
     s = r.osa.s
     out = ['<?xml version="1.0" encoding="UTF-8"?>', '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
            f"<name>{html.escape(r.project.nazev)}</name>"]
     for t in range(len(NAZVY)):
         out.append(f'<Style id="t{t}"><LineStyle><color>{kml_color(BARVY[t])}</color><width>5</width></LineStyle></Style>')
+    out.append(f'<Style id="st_line"><LineStyle><color>{kml_color("#1e3c72")}</color><width>7</width></LineStyle></Style>')
     for t, a, b in runs(r.analyza.typy):
         a0, b1 = max(a - 1, 0), min(b + 1, len(latlon) - 1)
         coords = " ".join(f"{p[1]:.6f},{p[0]:.6f},{r.z_kolej[i]:.1f}" for i, p in enumerate(latlon[a0:b1 + 1], a0))
         out.append(f"<Placemark><name>{NAZVY[t]} km {s[a0] / 1000:.2f}–{s[b1] / 1000:.2f}</name>"
                    f"<styleUrl>#t{t}</styleUrl><LineString><altitudeMode>absolute</altitudeMode>"
                    f"<coordinates>{coords}</coordinates></LineString></Placemark>")
-    for b, bs in zip(r.project.body, r.osa.body_s):
+    for idx_b, (b, bs) in enumerate(zip(r.project.body, r.osa.body_s)):
         k_i = min(int(np.searchsorted(s, bs)), len(s) - 1)
         zk = float(r.z_kolej[k_i])
         rel = zk - float(r.z_teren[k_i])
-        desc = f"{b.typ} · {b.popis_umisteni()} · niveleta {zk:.1f} m n. m. ({rel:+.1f} m vůči terénu)"
+        dl_txt = f" · {stanice_mod.delka_nastupiste_bodu(b, r.project.navrh):.0f} m ({b.popis_geometrie()})" if b.je_stanice else ""
+        desc = f"{b.typ}{dl_txt} · {b.popis_umisteni()} · niveleta {zk:.1f} m n. m. ({rel:+.1f} m vůči terénu)"
         out.append(f"<Placemark><name>{html.escape(b.nazev)}</name><description>{html.escape(desc)}</description>"
                    f"<Point><altitudeMode>absolute</altitudeMode><coordinates>{b.lon},{b.lat},{zk:.1f}"
                    f"</coordinates></Point></Placemark>")
+        if b.je_stanice:
+            g_st = stanice_mod.geometrie_stanice(b, r.project.body, idx_b, r.project.navrh, ds=15.0, crs=crs)
+            if g_st is not None and len(g_st.xy) > 1:
+                ll_st = xy_array_to_latlon(g_st.xy, crs=crs)
+                coords_st = " ".join(f"{p[1]:.6f},{p[0]:.6f},{zk:.1f}" for p in ll_st)
+                out.append(f"<Placemark><name>{html.escape(b.nazev)} (osa)</name><description>{html.escape(desc)}</description>"
+                           f"<styleUrl>#st_line</styleUrl><LineString><altitudeMode>absolute</altitudeMode>"
+                           f"<coordinates>{coords_st}</coordinates></LineString></Placemark>")
     out.append("</Document></kml>")
     return "\n".join(out)
 
